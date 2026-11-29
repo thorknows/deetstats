@@ -1,0 +1,662 @@
+-- DeetStats: on item tooltips, shows what each "+X Stat" line actually gives you,
+-- in green, one font size smaller, directly under the stat line.
+-- Talent / passive % bonuses and stat conversions (e.g. Mental Dexterity: Intellect -> Attack Power)
+-- are read from your learned talents' and passive spells' tooltip text, so they follow the game's real numbers.
+
+local DS = {}
+_G.DeetStats = DS
+
+local HEADER = "|cff33ff99DeetStats|r"
+local GREEN = { 0.25, 1, 0.25 }
+
+---------------------------------------------------------------------------
+-- Class data (vanilla-style base formulas)
+---------------------------------------------------------------------------
+local AP_PER_STR = { WARRIOR = 2, PALADIN = 2, SHAMAN = 2, DRUID = 2,
+                     ROGUE = 1, HUNTER = 1, MAGE = 1, PRIEST = 1, WARLOCK = 1 }
+local AP_PER_AGI = { ROGUE = 1, HUNTER = 1 }
+local RAP_PER_AGI = { HUNTER = 2, WARRIOR = 1, ROGUE = 1 }
+local AGI_PER_CRIT = { ROGUE = 29, HUNTER = 53 }             -- default 20 (level 60)
+local AGI_PER_DODGE = { ROGUE = 14.5, HUNTER = 26.5 }        -- default 20 (level 60)
+local INT_PER_SPELLCRIT = { PALADIN = 54, SHAMAN = 59.5, MAGE = 59.5, PRIEST = 59.2,
+                            WARLOCK = 60.6, DRUID = 60 }
+local SHIELD_CLASSES = { WARRIOR = true, PALADIN = true, SHAMAN = true }
+local MANA_CLASSES = { PALADIN = true, HUNTER = true, PRIEST = true, SHAMAN = true,
+                       MAGE = true, WARLOCK = true, DRUID = true }
+local MANA_TICK_PER_SPI = { PRIEST = 1/4, MAGE = 1/4 }       -- default 1/5, per 2 sec tick
+local HP_TICK_PER_SPI = { WARRIOR = 0.8, ROGUE = 0.5, HUNTER = 0.25, PALADIN = 0.25,
+                          SHAMAN = 0.11, DRUID = 0.09, PRIEST = 0.1, MAGE = 0.1, WARLOCK = 0.07 }
+
+local STAT_INDEX = { strength = 1, agility = 2, stamina = 3, intellect = 4, spirit = 5 }
+local STAT_LABEL = { "Strength", "Agility", "Stamina", "Intellect", "Spirit" }
+
+-- Buffs giving % to all stats
+local BUFF_ALLSTATS = { [20217] = 10, [25898] = 10, [24425] = 15 }
+local BUFF_ALLSTATS_NAMES = { ["Blessing of Kings"] = 10, ["Greater Blessing of Kings"] = 10,
+                              ["Spirit of Zandalar"] = 15 }
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+local function fmt(n, dec)
+    dec = dec or 0
+    local s = string.format("%." .. dec .. "f", n)
+    if dec > 0 then s = s:gsub("0+$", ""):gsub("%.$", "") end
+    return s
+end
+
+local function signed(n, dec)
+    local s = fmt(n, dec)
+    if n >= 0 then s = "+" .. s end
+    return s
+end
+
+-- whole numbers stay whole, otherwise one decimal
+local function smart(n)
+    if math.abs(n - math.floor(n + 0.5)) < 0.05 then return signed(math.floor(n + 0.5), 0) end
+    return signed(n, 1)
+end
+
+local function StripCodes(s)
+    s = s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return s
+end
+
+local function IterateBuffs(fn)
+    for i = 1, 40 do
+        local name, spellId
+        if C_UnitAuras and C_UnitAuras.GetBuffDataByIndex then
+            local aura = C_UnitAuras.GetBuffDataByIndex("player", i)
+            if aura then name, spellId = aura.name, aura.spellId end
+        elseif UnitBuff then
+            local r = { UnitBuff("player", i) }
+            name, spellId = r[1], r[10]
+        end
+        if not name then return end
+        fn(name, spellId)
+    end
+end
+
+local function GetDruidForm()
+    if select(2, UnitClass("player")) ~= "DRUID" then return nil end
+    if GetShapeshiftFormID then
+        local id = GetShapeshiftFormID()
+        if id == 1 then return "cat" end
+        if id == 5 or id == 8 then return "bear" end
+    end
+    return nil
+end
+
+---------------------------------------------------------------------------
+-- Reading talent / passive tooltips to find % bonuses and conversions
+---------------------------------------------------------------------------
+local scan = CreateFrame("GameTooltip", "DeetStatsScanTip", nil, "GameTooltipTemplate")
+
+local function ScanTooltip(method, ...)
+    if not scan[method] then return nil end
+    scan:SetOwner(WorldFrame, "ANCHOR_NONE")
+    scan:ClearLines()
+    if not pcall(scan[method], scan, ...) then return nil end
+    local name, lines = nil, {}
+    for i = 1, scan:NumLines() do
+        local fs = _G["DeetStatsScanTipTextLeft" .. i]
+        local t = fs and fs:GetText()
+        if t then
+            t = StripCodes(t)
+            if i == 1 then name = t end
+            table.insert(lines, t)
+        end
+    end
+    scan:Hide()
+    if not name then return nil end
+    return name, table.concat(lines, "\n")
+end
+
+local ALLOWED_OBJ = { total = true, maximum = true, max = true, ["and"] = true, all = true,
+                      stats = true, attributes = true, health = true, mana = true,
+                      strength = true, agility = true, stamina = true, intellect = true, spirit = true }
+
+-- objects: e.g. "total stamina", "strength and stamina", "maximum health"
+local function ObjectsToKeys(objects)
+    objects = objects:gsub("^your ", ""):gsub(",", " ")
+    local keys = {}
+    for word in objects:gmatch("%a+") do
+        if not ALLOWED_OBJ[word] then return nil end
+        if STAT_INDEX[word] then table.insert(keys, STAT_INDEX[word])
+        elseif word == "health" then table.insert(keys, "health")
+        elseif word == "mana" then table.insert(keys, "mana")
+        elseif word == "stats" or word == "attributes" then
+            for s = 1, 5 do table.insert(keys, s) end
+        end
+    end
+    return #keys > 0 and keys or nil
+end
+
+local TARGET_LABEL = { ap = "Attack Power", rap = "Ranged Attack Power",
+                       sp = "Spell Damage and Healing", armor = "Armor" }
+
+-- Which stat-like things does this text name as the *receiving* side of a conversion?
+local function ConversionTargets(before)
+    local t = {}
+    if before:find("melee and ranged attack power") then
+        t[#t + 1] = "ap"; t[#t + 1] = "rap"
+    elseif before:find("ranged attack power") then
+        t[#t + 1] = "rap"
+    elseif before:find("attack power") then
+        t[#t + 1] = "ap"
+    end
+    if before:find("spell power") or before:find("spell damage") or before:find("healing") then
+        t[#t + 1] = "sp"
+    end
+    if #t == 0 and before:find("armor") then t[#t + 1] = "armor" end
+    return t
+end
+
+-- Parses one tooltip text; calls addMod(key, pct, source) / addConv(srcStat, target, pct, source)
+local function ParseEffects(source, text, addMod, addConv)
+    text = text:lower()
+    local cut = text:find("next rank")
+    if cut then text = text:sub(1, cut - 1) end
+
+    for sentence in text:gmatch("[^%.\n]+") do
+        local conditional = sentence:find("while ") or sentence:find(" form") or sentence:find("chance")
+            or sentence:find("for %d+ sec") or sentence:find("party") or sentence:find("raid")
+            or sentence:find(" pet") or sentence:find("nearby") or sentence:find("allies")
+            or sentence:find("after ") or sentence:find("when ")
+        if not conditional then
+            -- conversions: "... attack power by 100% of your intellect",
+            -- "attack power equal to 100% of your total intellect", "... 100% of intellect"
+            local converted = false
+            local pos = 1
+            while true do
+                local s, e, pct, rest = sentence:find("([%d%.]+)%%%s+of%s+([%a ]+)", pos)
+                if not s then break end
+                pos = e + 1
+                rest = rest:gsub("^your ", ""):gsub("^total ", "")
+                local idx = STAT_INDEX[rest:match("^(%a+)") or ""]
+                if idx then
+                    for _, tgt in ipairs(ConversionTargets(sentence:sub(1, s - 1))) do
+                        addConv(idx, tgt, tonumber(pct), source)
+                        converted = true
+                    end
+                end
+            end
+
+            if not converted and not sentence:find("of your") then
+                for clause in (sentence .. " but "):gmatch("(.-) but ") do
+                    -- active voice: "increases your total stamina by 3%"
+                    local verb, objects, pct = clause:match("(%a+) your (.-) by ([%d%.]+)%%")
+                    local sign
+                    if verb then
+                        if verb:find("^increas") or verb:find("^rais") then sign = 1
+                        elseif verb:find("^reduc") or verb:find("^decreas") or verb:find("^lower") then sign = -1 end
+                    else
+                        -- passive voice: "total health increased by 5%"
+                        objects, pct = clause:match("^%s*(.-) increased by ([%d%.]+)%%")
+                        if objects then sign = 1 end
+                        if not objects then
+                            objects, pct = clause:match("^%s*(.-) reduced by ([%d%.]+)%%")
+                            if objects then sign = -1 end
+                        end
+                    end
+                    if sign and objects then
+                        local keys = ObjectsToKeys(objects)
+                        if keys then
+                            for _, k in ipairs(keys) do addMod(k, sign * tonumber(pct), source) end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function GetPassiveSpellIDs()
+    local ids = {}
+    pcall(function()
+        if C_SpellBook and C_SpellBook.GetNumSpellBookSkillLines and Enum and Enum.SpellBookSpellBank then
+            for line = 1, C_SpellBook.GetNumSpellBookSkillLines() do
+                local info = C_SpellBook.GetSpellBookSkillLineInfo(line)
+                if info then
+                    for i = info.itemIndexOffset + 1, info.itemIndexOffset + info.numSpellBookItems do
+                        local item = C_SpellBook.GetSpellBookItemInfo(i, Enum.SpellBookSpellBank.Player)
+                        if item and item.spellID and item.isPassive then table.insert(ids, item.spellID) end
+                    end
+                end
+            end
+        elseif GetNumSpellTabs then
+            for t = 1, GetNumSpellTabs() do
+                local _, _, offset, num = GetSpellTabInfo(t)
+                for i = offset + 1, offset + num do
+                    local _, id = GetSpellBookItemInfo(i, BOOKTYPE_SPELL or "spell")
+                    if id and IsPassiveSpell and IsPassiveSpell(i, BOOKTYPE_SPELL or "spell") then
+                        table.insert(ids, id)
+                    end
+                end
+            end
+        end
+    end)
+    return ids
+end
+
+-- Returns name, rank for a talent, coping with different client API shapes
+local function TalentNameRank(tab, i)
+    local r = { pcall(GetTalentInfo, tab, i) }
+    if not r[1] then return nil end
+    local name, rank = r[2], r[6]
+    if type(name) == "table" then
+        rank = name.rank or name.currentRank
+        name = name.name
+    end
+    return name, rank
+end
+
+-- Cached permanent modifiers (talents + passives). Rebuilt when talents/spells change.
+local permanent
+local function BuildPermanent()
+    permanent = { mods = {}, convs = {}, log = {}, talents = 0, passives = 0 }
+    -- diagnostics, saved to WTF/.../SavedVariables/DeetStats.lua for troubleshooting
+    local diag = {
+        time = date and date("%Y-%m-%d %H:%M:%S"),
+        class = select(2, UnitClass("player")), level = UnitLevel("player"),
+        api = {
+            GetNumTalentTabs = GetNumTalentTabs ~= nil, GetNumTalents = GetNumTalents ~= nil,
+            GetTalentInfo = GetTalentInfo ~= nil, SetTalent = scan.SetTalent ~= nil,
+            C_SpellBook = C_SpellBook ~= nil, C_ClassTalents = C_ClassTalents ~= nil,
+            C_Traits = C_Traits ~= nil, C_SpecializationInfo = C_SpecializationInfo ~= nil,
+            GetSpellTabInfo = GetSpellTabInfo ~= nil,
+        },
+        tabs = GetNumTalentTabs and GetNumTalentTabs() or "n/a",
+        talents = {}, passives = {}, mods = {}, convs = {},
+    }
+    permanent.diag = diag
+    local seen = {}
+    local function addMod(key, pct, source)
+        table.insert(permanent.mods, { key = key, pct = pct, source = source })
+    end
+    local function addConv(src, tgt, pct, source)
+        table.insert(permanent.convs, { src = src, tgt = tgt, pct = pct, source = source })
+    end
+    local function handle(kind, name, text, key)
+        key = key or name
+        if name and text and not seen[key] then
+            seen[key] = true
+            seen[name] = true   -- so a talent that also shows up as a spellbook passive isn't counted twice
+            table.insert(permanent.log, { kind = kind, name = name, text = text })
+            ParseEffects(name, text, addMod, addConv)
+        end
+    end
+
+    if GetNumTalentTabs and GetNumTalents then
+        for tab = 1, (GetNumTalentTabs() or 0) do
+            for i = 1, (GetNumTalents(tab) or 0) do
+                local name, rank = TalentNameRank(tab, i)
+                local raw = { pcall(GetTalentInfo, tab, i) }
+                for k = 1, #raw do raw[k] = tostring(raw[k]) end
+                local _, dtext = ScanTooltip("SetTalent", tab, i)
+                table.insert(diag.talents, { tab = tab, index = i, raw = table.concat(raw, ", "),
+                                             text = dtext or "<no tooltip text>" })
+                if name then
+                    local _, text = ScanTooltip("SetTalent", tab, i)
+                    if text and not rank then
+                        -- rank unknown from the API: read "Rank x/y" from the tooltip
+                        rank = tonumber(text:match("[Rr]ank (%d+)/%d+"))
+                    end
+                    if rank and rank > 0 then
+                        permanent.talents = permanent.talents + 1
+                        handle("talent", name, text)
+                    end
+                end
+            end
+        end
+    end
+    -- Modern talent system (C_ClassTalents / C_Traits), used by WoW Forever
+    if C_Traits and C_ClassTalents and C_ClassTalents.GetActiveConfigID then
+        diag.traits = {}
+        local ok, err = pcall(function()
+            local configID = C_ClassTalents.GetActiveConfigID()
+            diag.configID = tostring(configID)
+            if not configID then return end
+            local config = C_Traits.GetConfigInfo(configID)
+            if not config or not config.treeIDs then return end
+            for _, treeID in ipairs(config.treeIDs) do
+                for _, nodeID in ipairs(C_Traits.GetTreeNodes(treeID) or {}) do
+                    local node = C_Traits.GetNodeInfo(configID, nodeID)
+                    local rank = node and (node.activeRank or node.currentRank or node.ranksPurchased) or 0
+                    local entryID = node and node.activeEntry and node.activeEntry.entryID
+                    if rank > 0 and entryID then
+                        local entry = C_Traits.GetEntryInfo(configID, entryID)
+                        local def = entry and entry.definitionID and C_Traits.GetDefinitionInfo(entry.definitionID)
+                        local spellID = def and (def.overriddenSpellID or def.spellID)
+                        local name, text, method
+                        -- SetTraitEntry shows the tooltip for the rank you actually have
+                        if scan.SetTraitEntry then
+                            name, text = ScanTooltip("SetTraitEntry", entryID, rank)
+                            method = "SetTraitEntry"
+                        end
+                        if not text and spellID then
+                            name, text = ScanTooltip("SetSpellByID", spellID)
+                            method = "SetSpellByID"
+                        end
+                        if not text and spellID and C_Spell and C_Spell.GetSpellDescription then
+                            text = C_Spell.GetSpellDescription(spellID)
+                            name = C_Spell.GetSpellName and C_Spell.GetSpellName(spellID) or tostring(spellID)
+                            method = "GetSpellDescription"
+                        end
+                        -- the tooltip's first line is "Passive"/"Instant", not the name: ask the spell API
+                        local spellName
+                        if spellID then
+                            if C_Spell and C_Spell.GetSpellName then spellName = C_Spell.GetSpellName(spellID)
+                            elseif GetSpellInfo then spellName = GetSpellInfo(spellID) end
+                        end
+                        name = (def and def.overrideName) or spellName or ("Talent " .. tostring(entryID))
+                        table.insert(diag.traits, { node = nodeID, entry = entryID, spell = spellID,
+                            rank = rank, max = node.maxRanks, name = name or "?", method = method,
+                            text = text or "<no text>" })
+                        if text then
+                            permanent.talents = permanent.talents + 1
+                            handle("talent", name, text, "entry" .. tostring(entryID))
+                        end
+                    end
+                end
+            end
+        end)
+        if not ok then diag.traitsError = tostring(err) end
+    end
+
+    for _, id in ipairs(GetPassiveSpellIDs()) do
+        local name, text = ScanTooltip("SetSpellByID", id)
+        if name then permanent.passives = permanent.passives + 1 end
+        table.insert(diag.passives, { id = id, name = name or "?", text = text or "<no tooltip text>" })
+        handle("passive", name, text)
+    end
+    for _, m in ipairs(permanent.mods) do
+        table.insert(diag.mods, string.format("%s: %s %+g%%", m.source, tostring(m.key), m.pct))
+    end
+    for _, c in ipairs(permanent.convs) do
+        table.insert(diag.convs, string.format("%s: %g%% of stat %d -> %s", c.source, c.pct, c.src, c.tgt))
+    end
+    DeetStatsDB = DeetStatsDB or {}
+    DeetStatsDB.diag = diag
+end
+
+local dirty = true
+-- Returns mods[key] = multiplier, convs[srcStat][target] = percent, plus a list of sources
+local function GetModifiers()
+    if dirty or not permanent then BuildPermanent(); dirty = false end
+    local mods, convs, sources = {}, {}, {}
+    local function addMod(key, pct, source)
+        mods[key] = (mods[key] or 1) * (1 + pct / 100)
+        table.insert(sources, string.format("%s: %s %+g%%", source,
+            type(key) == "number" and STAT_LABEL[key] or key, pct))
+    end
+    for _, m in ipairs(permanent.mods) do addMod(m.key, m.pct, m.source) end
+    for _, c in ipairs(permanent.convs) do
+        convs[c.src] = convs[c.src] or {}
+        convs[c.src][c.tgt] = (convs[c.src][c.tgt] or 0) + c.pct
+        table.insert(sources, string.format("%s: %g%% of %s -> %s", c.source, c.pct,
+            STAT_LABEL[c.src], TARGET_LABEL[c.tgt]))
+    end
+    IterateBuffs(function(name, spellId)
+        local pct = (spellId and BUFF_ALLSTATS[spellId]) or BUFF_ALLSTATS_NAMES[name]
+        if pct then for s = 1, 5 do addMod(s, pct, name) end end
+    end)
+    return mods, convs, sources
+end
+
+---------------------------------------------------------------------------
+-- What does +amount of a stat give?  Returns a list of strings.
+---------------------------------------------------------------------------
+local function CritPerAgi(class)
+    if GetCritChanceFromAgility then
+        local ok, v = pcall(GetCritChanceFromAgility, "player")
+        local _, agi = UnitStat("player", 2)
+        if ok and v and v > 0 and agi and agi > 0 then return v / agi end
+    end
+    return 1 / (AGI_PER_CRIT[class] or 20)
+end
+
+local function SpellCritPerInt(class)
+    if not INT_PER_SPELLCRIT[class] then return nil end
+    if GetSpellCritChanceFromIntellect then
+        local ok, v = pcall(GetSpellCritChanceFromIntellect, "player")
+        local _, int = UnitStat("player", 4)
+        if ok and v and v > 0 and int and int > 0 then return v / int end
+    end
+    return 1 / INT_PER_SPELLCRIT[class]
+end
+
+
+local function Effects(statIdx, amount)
+    local _, class = UnitClass("player")
+    local mods, convs = GetModifiers()
+    local mult = mods[statIdx] or 1
+    local e = amount * mult
+    local out = {}
+    local function add(s) table.insert(out, s) end
+    -- totals that can come from several sources (base formula + talent conversions)
+    local tot = { ap = 0, rap = 0, sp = 0, armor = 0 }
+
+    if math.abs(mult - 1) > 0.0001 then
+        add(string.format("(%s %s after talents/buffs)", smart(e), STAT_LABEL[statIdx]))
+    end
+
+    if statIdx == 1 then
+        local form = GetDruidForm()
+        tot.ap = tot.ap + e * ((form == "cat" or form == "bear") and 2 or (AP_PER_STR[class] or 1))
+        if SHIELD_CLASSES[class] then add(smart(e / 20) .. " Block Value") end
+
+    elseif statIdx == 2 then
+        add(signed(e * CritPerAgi(class), 2) .. "% Crit")
+        add(signed(e / (AGI_PER_DODGE[class] or 20), 2) .. "% Dodge")
+        tot.armor = tot.armor + e * 2
+        tot.ap = tot.ap + e * (AP_PER_AGI[class] or ((GetDruidForm() == "cat") and 1 or 0))
+        tot.rap = tot.rap + e * (RAP_PER_AGI[class] or 0)
+
+    elseif statIdx == 3 then
+        add(smart(e * 10 * (mods.health or 1)) .. " Health")
+
+    elseif statIdx == 4 then
+        if MANA_CLASSES[class] then
+            add(smart(e * 15 * (mods.mana or 1)) .. " Mana")
+            local sc = SpellCritPerInt(class)
+            if sc then add(signed(e * sc, 2) .. "% Spell Crit") end
+        end
+
+    elseif statIdx == 5 then
+        if MANA_CLASSES[class] then
+            add(signed(e * (MANA_TICK_PER_SPI[class] or 1/5) * 2.5, 1) .. " Mana per 5 sec (not casting)")
+        end
+        local _, race = UnitRace("player")
+        local hp = HP_TICK_PER_SPI[class] or 0.1
+        if race == "Troll" then hp = hp * 1.1 end
+        add(signed(e * hp, 1) .. " Health per 2 sec (out of combat)")
+    end
+
+    -- talent / passive conversions from this stat (e.g. Intellect -> Attack Power)
+    for tgt, pct in pairs(convs[statIdx] or {}) do
+        tot[tgt] = (tot[tgt] or 0) + e * pct / 100
+    end
+    for _, k in ipairs({ "ap", "rap", "sp", "armor" }) do
+        if math.abs(tot[k]) >= 0.05 then add(smart(tot[k]) .. " " .. TARGET_LABEL[k]) end
+    end
+    return out
+end
+
+---------------------------------------------------------------------------
+-- Item tooltip annotation
+---------------------------------------------------------------------------
+local function ParseStatLine(text)
+    text = StripCodes(text):lower()
+    text = text:gsub("^enchanted: ", "")
+    local sign, num, stat = text:match("^([%+%-])(%d+) (%a+)$")
+    if not sign then return nil end
+    local idx = STAT_INDEX[stat]
+    if not idx then return nil end
+    local n = tonumber(num)
+    if sign == "-" then n = -n end
+    return idx, n
+end
+
+-- How it works: invisible lines (non-breaking spaces) are appended to the stat line itself, so the
+-- tooltip makes room and pushes everything below down. Our smaller green text is drawn in that space.
+local NBSP = "\194\160"
+local INDENT = 12        -- pixels the green lines are indented
+local BOTTOM_MARGIN = 4  -- pixels of space under the last green line
+local state = {}   -- [tooltip] = { fontstrings, used, minWidth, active }
+
+local function Restore(tt)
+    local st = state[tt]
+    if not st or not st.active then return end
+    for _, fs in ipairs(st.fontstrings) do fs:Hide(); fs:SetText("") end
+    st.used = 0
+    if st.minWidth and tt.SetMinimumWidth then tt:SetMinimumWidth(st.minWidth) end
+    st.minWidth = nil
+    for _, sp in ipairs(st.spacings) do sp.fs:SetSpacing(sp.spacing) end
+    wipe(st.spacings)
+    st.active = false
+end
+
+local function GetState(tt)
+    local st = state[tt]
+    if not st then
+        st = { fontstrings = {}, used = 0, spacings = {} }
+        state[tt] = st
+        tt:HookScript("OnHide", function() Restore(tt) end)
+        pcall(tt.HookScript, tt, "OnTooltipCleared", function() Restore(tt) end)
+    end
+    return st
+end
+
+local function Annotate(tt)
+    if not tt or tt == scan or not tt.GetName or not tt:GetName() then return end
+    local st = GetState(tt)
+    if st.active then return end
+    local name = tt:GetName()
+    local found = {}
+    for i = 1, tt:NumLines() do
+        local left = _G[name .. "TextLeft" .. i]
+        local text = left and left:GetText()
+        if text then
+            -- if we already padded this line earlier (tooltip re-shown without clearing), strip it
+            local nl = text:find("\n" .. NBSP, 1, true)
+            if nl then text = text:sub(1, nl - 1); left:SetText(text) end
+            local idx, amount = ParseStatLine(text)
+            if idx then
+                local lines = Effects(idx, amount)
+                if #lines > 0 then table.insert(found, { left = left, lines = lines }) end
+            end
+        end
+    end
+    if #found == 0 then return end
+    st.active = true
+
+    local widest = 0
+    for _, f in ipairs(found) do
+        local left = f.left
+        local firstHeight = left:GetStringHeight()
+        local spacing = (left.GetSpacing and left:GetSpacing()) or 0
+        -- reserve one invisible line per green line
+        left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #f.lines))
+        -- stretch the reserved lines a bit so the green block ends with a small margin
+        if left.SetSpacing then
+            table.insert(st.spacings, { fs = left, spacing = spacing })
+            left:SetSpacing(spacing + BOTTOM_MARGIN / #f.lines)
+        end
+
+        st.used = st.used + 1
+        local fs = st.fontstrings[st.used]
+        if not fs then
+            fs = tt:CreateFontString(nil, "ARTWORK")
+            fs:SetJustifyH("LEFT")
+            st.fontstrings[st.used] = fs
+        end
+        local file, size, flags = left:GetFont()
+        fs:SetFont(file, math.max((size or 12) - 1, 6), flags or "")
+        fs:SetSpacing(spacing + 1)   -- smaller font: add a little spacing so lines line up with the reserved space
+        fs:SetTextColor(GREEN[1], GREEN[2], GREEN[3])
+        fs:SetText(table.concat(f.lines, "\n"))
+        fs:ClearAllPoints()
+        fs:SetPoint("TOPLEFT", left, "TOPLEFT", INDENT, -(firstHeight + spacing + 1))
+        fs:Show()
+        widest = math.max(widest, fs:GetStringWidth())
+    end
+
+    if tt.SetMinimumWidth and tt.GetMinimumWidth then
+        st.minWidth = tt:GetMinimumWidth() or 0
+        local need = widest + 30 + INDENT
+        if need > st.minWidth then tt:SetMinimumWidth(need) end
+    end
+    if tt:IsShown() then tt:Show() end
+end
+
+local errShown = false
+local function SafeAnnotate(tt)
+    local ok, err = pcall(Annotate, tt)
+    if not ok and not errShown then
+        errShown = true
+        print(HEADER .. " error: " .. tostring(err))
+    end
+end
+
+if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType then
+    TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, SafeAnnotate)
+else
+    for _, n in ipairs({ "GameTooltip", "ItemRefTooltip", "ShoppingTooltip1", "ShoppingTooltip2" }) do
+        local tt = _G[n]
+        if tt then pcall(tt.HookScript, tt, "OnTooltipSetItem", SafeAnnotate) end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Events: rescan talents/passives when they change
+---------------------------------------------------------------------------
+local ev = CreateFrame("Frame")
+for _, e in ipairs({ "PLAYER_LOGIN", "CHARACTER_POINTS_CHANGED", "PLAYER_TALENT_UPDATE",
+                     "SPELLS_CHANGED", "LEARNED_SPELL_IN_TAB", "PLAYER_LEVEL_UP",
+                     "TRAIT_CONFIG_UPDATED", "TRAIT_NODE_CHANGED", "ACTIVE_PLAYER_SPECIALIZATION_CHANGED" }) do
+    pcall(ev.RegisterEvent, ev, e)
+end
+ev:SetScript("OnEvent", function(_, event)
+    dirty = true
+    if event == "PLAYER_LOGIN" then
+        -- build once right away so the diagnostics get saved even without hovering an item
+        if C_Timer and C_Timer.After then C_Timer.After(3, function() pcall(GetModifiers) end) end
+        print(HEADER .. " loaded. Hover an item with stats. Type /deetstats to see detected talent bonuses.")
+    end
+end)
+
+---------------------------------------------------------------------------
+-- /deetstats : list detected modifiers
+---------------------------------------------------------------------------
+SLASH_DEETSTATS1 = "/deetstats"
+SlashCmdList.DEETSTATS = function(msg)
+    msg = (msg or ""):lower()
+    dirty = true
+    local ok, res, _, sources = pcall(GetModifiers)
+    if not ok then print(HEADER .. " error: " .. tostring(res)); return end
+
+    if msg:find("talent") then
+        -- dump the text of every learned talent / passive that mentions a percentage
+        print(string.format("%s: read %d learned talents and %d passive spells.", HEADER,
+            permanent.talents, permanent.passives))
+        for _, entry in ipairs(permanent.log) do
+            if entry.text:find("%%") then
+                local body = entry.text:gsub("\n", " | ")
+                print("|cffffd200" .. entry.kind .. " " .. entry.name .. "|r: " .. body)
+            end
+        end
+        return
+    end
+
+    print(string.format("%s: read %d learned talents and %d passive spells.", HEADER,
+        permanent.talents, permanent.passives))
+    if #sources == 0 then
+        print(HEADER .. ": no talent/passive/buff stat modifiers detected.")
+    else
+        print(HEADER .. ": detected modifiers:")
+        for _, s in ipairs(sources) do print("   " .. s) end
+    end
+    print(HEADER .. ": type /deetstats talents to see the raw talent text if something is missing.")
+end

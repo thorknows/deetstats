@@ -1,0 +1,50 @@
+# DeetStats
+
+A World of Warcraft: Forever addon that shows what the stats on an item actually give you.
+
+Under every `+X Stat` line on an item tooltip, DeetStats adds indented green lines (one font size smaller) with the real value of that stat for your character:
+
+```
++9 Intellect
+    (+9.4 Intellect after talents/buffs)
+    +140 Mana
+    +0.16% Spell Crit
+    +9.4 Attack Power
+    +2.8 Spell Damage and Healing
+```
+
+## What it calculates
+
+| Stat | Shows |
+|---|---|
+| Strength | Attack Power, Block Value (shield classes) |
+| Agility | Crit, Dodge, Armor, Attack Power / Ranged Attack Power where the class gets it |
+| Stamina | Health (including % health bonuses) |
+| Intellect | Mana, Spell Crit (mana classes) |
+| Spirit | Mana regen outside the 5-second rule, out-of-combat health regen |
+
+## Talents, passives and buffs
+
+DeetStats reads the tooltip text of your **learned talents** (via the `C_ClassTalents` / `C_Traits` talent system) and **passive spells**, and applies what it finds:
+
+- **% stat bonuses**, e.g. *Ancestral Knowledge*: "Increases your Intellect by 4%"
+- **Stat conversions**, e.g. *Mental Dexterity*: "Increases your Attack Power by an amount equal to 100% of your Intellect", or *Mental Quickness*: spell damage and healing from Intellect
+- **Buffs**: Blessing of Kings, Spirit of Zandalar
+
+Because it reads the in-game text, the numbers follow the actual rank you have. Conditional effects (procs, forms, "while ..." effects) are deliberately ignored.
+
+## Commands
+
+- `/deetstats` lists every talent, passive and buff modifier that was detected.
+- `/deetstats talents` prints the raw text of learned talents and passives that mention a percentage.
+
+A diagnostic dump is also saved to `WTF/Account/<account>/SavedVariables/DeetStats.lua` for troubleshooting.
+
+## Install
+
+Copy the `DeetStats` folder into `World of Warcraft/_forever_/Interface/AddOns/`.
+
+## Limitations
+
+- English client only (talent text is parsed in English).
+- Base formulas (health per Stamina, mana per Intellect, crit per Agility and so on) use classic values. Crit and dodge ratios are level 60 values unless the client provides them.
