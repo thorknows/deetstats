@@ -5,8 +5,7 @@ A World of Warcraft: Forever addon that shows what the stats on an item actually
 Under every `+X Stat` line on an item tooltip, DeetStats adds indented green lines (one font size smaller) with the real value of that stat for your character:
 
 ```
-+9 Intellect
-    (+9.4 Intellect after talents/buffs)
++9 Intellect (+9.4)
     +140 Mana
     +0.16% Spell Crit
     +9.4 Attack Power
@@ -23,19 +22,18 @@ Under every `+X Stat` line on an item tooltip, DeetStats adds indented green lin
 | Intellect | Mana, Spell Crit (mana classes) |
 | Spirit | Mana regen outside the 5-second rule, out-of-combat health regen |
 
-## Talents, passives and buffs
+## Talents and passives
 
 DeetStats reads the tooltip text of your **learned talents** (via the `C_ClassTalents` / `C_Traits` talent system) and **passive spells**, and applies what it finds:
 
 - **% stat bonuses**, e.g. *Ancestral Knowledge*: "Increases your Intellect by 4%"
 - **Stat conversions**, e.g. *Mental Dexterity*: "Increases your Attack Power by an amount equal to 100% of your Intellect", or *Mental Quickness*: spell damage and healing from Intellect
-- **Buffs**: Blessing of Kings, Spirit of Zandalar
 
-Because it reads the in-game text, the numbers follow the actual rank you have. Conditional effects (procs, forms, "while ..." effects) are deliberately ignored.
+Because it reads the in-game text, the numbers follow the actual rank you have. If a talent boosts a stat, the real amount is shown in parentheses on the stat line, e.g. `+10 Stamina (+11)`. Temporary buffs such as Blessing of Kings and conditional effects (procs, forms, "while ..." effects) are deliberately ignored.
 
 ## Commands
 
-- `/deetstats` lists every talent, passive and buff modifier that was detected.
+- `/deetstats` lists every talent and passive modifier that was detected.
 - `/deetstats talents` prints the raw text of learned talents and passives that mention a percentage.
 
 A diagnostic dump is also saved to `WTF/Account/<account>/SavedVariables/DeetStats.lua` for troubleshooting.

@@ -30,11 +30,6 @@ local HP_TICK_PER_SPI = { WARRIOR = 0.8, ROGUE = 0.5, HUNTER = 0.25, PALADIN = 0
 local STAT_INDEX = { strength = 1, agility = 2, stamina = 3, intellect = 4, spirit = 5 }
 local STAT_LABEL = { "Strength", "Agility", "Stamina", "Intellect", "Spirit" }
 
--- Buffs giving % to all stats
-local BUFF_ALLSTATS = { [20217] = 10, [25898] = 10, [24425] = 15 }
-local BUFF_ALLSTATS_NAMES = { ["Blessing of Kings"] = 10, ["Greater Blessing of Kings"] = 10,
-                              ["Spirit of Zandalar"] = 15 }
-
 ---------------------------------------------------------------------------
 -- Helpers
 ---------------------------------------------------------------------------
@@ -61,21 +56,6 @@ local function StripCodes(s)
     s = s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
     s = s:gsub("^%s+", ""):gsub("%s+$", "")
     return s
-end
-
-local function IterateBuffs(fn)
-    for i = 1, 40 do
-        local name, spellId
-        if C_UnitAuras and C_UnitAuras.GetBuffDataByIndex then
-            local aura = C_UnitAuras.GetBuffDataByIndex("player", i)
-            if aura then name, spellId = aura.name, aura.spellId end
-        elseif UnitBuff then
-            local r = { UnitBuff("player", i) }
-            name, spellId = r[1], r[10]
-        end
-        if not name then return end
-        fn(name, spellId)
-    end
 end
 
 local function GetDruidForm()
@@ -398,10 +378,6 @@ local function GetModifiers()
         table.insert(sources, string.format("%s: %g%% of %s -> %s", c.source, c.pct,
             STAT_LABEL[c.src], TARGET_LABEL[c.tgt]))
     end
-    IterateBuffs(function(name, spellId)
-        local pct = (spellId and BUFF_ALLSTATS[spellId]) or BUFF_ALLSTATS_NAMES[name]
-        if pct then for s = 1, 5 do addMod(s, pct, name) end end
-    end)
     return mods, convs, sources
 end
 
@@ -437,10 +413,6 @@ local function Effects(statIdx, amount)
     local function add(s) table.insert(out, s) end
     -- totals that can come from several sources (base formula + talent conversions)
     local tot = { ap = 0, rap = 0, sp = 0, armor = 0 }
-
-    if math.abs(mult - 1) > 0.0001 then
-        add(string.format("(%s %s after talents/buffs)", smart(e), STAT_LABEL[statIdx]))
-    end
 
     if statIdx == 1 then
         local form = GetDruidForm()
@@ -481,7 +453,7 @@ local function Effects(statIdx, amount)
     for _, k in ipairs({ "ap", "rap", "sp", "armor" }) do
         if math.abs(tot[k]) >= 0.05 then add(smart(tot[k]) .. " " .. TARGET_LABEL[k]) end
     end
-    return out
+    return out, e, mult
 end
 
 ---------------------------------------------------------------------------
@@ -502,6 +474,7 @@ end
 -- How it works: invisible lines (non-breaking spaces) are appended to the stat line itself, so the
 -- tooltip makes room and pushes everything below down. Our smaller green text is drawn in that space.
 local NBSP = "\194\160"
+local MARK = "|cff40ff40 ("   -- start of the "(+11)" we append to boosted stat lines
 local INDENT = 12        -- pixels the green lines are indented
 local BOTTOM_MARGIN = 4  -- pixels of space under the last green line
 local state = {}   -- [tooltip] = { fontstrings, used, minWidth, active }
@@ -529,27 +502,60 @@ local function GetState(tt)
     return st
 end
 
+-- Long "Equip: Increases damage and healing done by magical spells..." lines -> short form.
+-- Returns the replacement text, or nil if the line isn't one of these.
+local function ShortenEquipLine(text)
+    local t = StripCodes(text):lower()
+    if not t:find("^equip: ") then return nil end
+    -- already-short lines like "Equip: +8 Attack Power." -> "+8 Attack Power"
+    local plain = StripCodes(text):match("^[Ee]quip: ([%+%-]%d+[^%.]*)%.?$")
+    if plain then return plain end
+    local n = t:match("^equip: increases damage and healing done by magical spells and effects by up to (%d+)")
+    if n then return "+" .. n .. " Magic Damage" end
+    n = t:match("^equip: increases healing done by magical spells and effects by up to (%d+)")
+        or t:match("^equip: increases healing done by spells and effects by up to (%d+)")
+    if n then return "+" .. n .. " Healing Power" end
+    local school
+    school, n = t:match("^equip: increases damage done by (%a+) spells and effects by up to (%d+)")
+    if school then return "+" .. n .. " " .. school:sub(1, 1):upper() .. school:sub(2) .. " Damage" end
+    return nil
+end
+
 local function Annotate(tt)
     if not tt or tt == scan or not tt.GetName or not tt:GetName() then return end
     local st = GetState(tt)
     if st.active then return end
     local name = tt:GetName()
     local found = {}
+    local shortened = false
     for i = 1, tt:NumLines() do
         local left = _G[name .. "TextLeft" .. i]
         local text = left and left:GetText()
+        local short = text and ShortenEquipLine(text)
+        if short then
+            left:SetText(short)
+            shortened = true
+            text = nil
+        end
         if text then
             -- if we already padded this line earlier (tooltip re-shown without clearing), strip it
-            local nl = text:find("\n" .. NBSP, 1, true)
+            local nl = text:find(MARK, 1, true) or text:find("\n" .. NBSP, 1, true)
             if nl then text = text:sub(1, nl - 1); left:SetText(text) end
             local idx, amount = ParseStatLine(text)
             if idx then
-                local lines = Effects(idx, amount)
+                local lines, eff, mult = Effects(idx, amount)
+                -- stat boosted by a talent: show the real amount in parentheses, e.g. "+10 Stamina (+11)"
+                if math.abs(mult - 1) > 0.0001 then
+                    left:SetText(text .. MARK .. smart(eff) .. ")|r")
+                end
                 if #lines > 0 then table.insert(found, { left = left, lines = lines }) end
             end
         end
     end
-    if #found == 0 then return end
+    if #found == 0 then
+        if shortened and tt:IsShown() then tt:Show() end   -- resize to the shorter lines
+        return
+    end
     st.active = true
 
     local widest = 0
@@ -653,7 +659,7 @@ SlashCmdList.DEETSTATS = function(msg)
     print(string.format("%s: read %d learned talents and %d passive spells.", HEADER,
         permanent.talents, permanent.passives))
     if #sources == 0 then
-        print(HEADER .. ": no talent/passive/buff stat modifiers detected.")
+        print(HEADER .. ": no talent/passive stat modifiers detected.")
     else
         print(HEADER .. ": detected modifiers:")
         for _, s in ipairs(sources) do print("   " .. s) end
