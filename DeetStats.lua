@@ -114,7 +114,7 @@ local function ObjectsToKeys(objects)
 end
 
 local TARGET_LABEL = { ap = "Attack Power", rap = "Ranged Attack Power",
-                       sp = "Spell Damage and Healing", armor = "Armor" }
+                       sp = "Magic Damage", armor = "Armor" }
 
 -- Which stat-like things does this text name as the *receiving* side of a conversion?
 local function ConversionTargets(before)
@@ -236,21 +236,6 @@ end
 local permanent
 local function BuildPermanent()
     permanent = { mods = {}, convs = {}, log = {}, talents = 0, passives = 0 }
-    -- diagnostics, saved to WTF/.../SavedVariables/DeetStats.lua for troubleshooting
-    local diag = {
-        time = date and date("%Y-%m-%d %H:%M:%S"),
-        class = select(2, UnitClass("player")), level = UnitLevel("player"),
-        api = {
-            GetNumTalentTabs = GetNumTalentTabs ~= nil, GetNumTalents = GetNumTalents ~= nil,
-            GetTalentInfo = GetTalentInfo ~= nil, SetTalent = scan.SetTalent ~= nil,
-            C_SpellBook = C_SpellBook ~= nil, C_ClassTalents = C_ClassTalents ~= nil,
-            C_Traits = C_Traits ~= nil, C_SpecializationInfo = C_SpecializationInfo ~= nil,
-            GetSpellTabInfo = GetSpellTabInfo ~= nil,
-        },
-        tabs = GetNumTalentTabs and GetNumTalentTabs() or "n/a",
-        talents = {}, passives = {}, mods = {}, convs = {},
-    }
-    permanent.diag = diag
     local seen = {}
     local function addMod(key, pct, source)
         table.insert(permanent.mods, { key = key, pct = pct, source = source })
@@ -272,11 +257,6 @@ local function BuildPermanent()
         for tab = 1, (GetNumTalentTabs() or 0) do
             for i = 1, (GetNumTalents(tab) or 0) do
                 local name, rank = TalentNameRank(tab, i)
-                local raw = { pcall(GetTalentInfo, tab, i) }
-                for k = 1, #raw do raw[k] = tostring(raw[k]) end
-                local _, dtext = ScanTooltip("SetTalent", tab, i)
-                table.insert(diag.talents, { tab = tab, index = i, raw = table.concat(raw, ", "),
-                                             text = dtext or "<no tooltip text>" })
                 if name then
                     local _, text = ScanTooltip("SetTalent", tab, i)
                     if text and not rank then
@@ -293,10 +273,8 @@ local function BuildPermanent()
     end
     -- Modern talent system (C_ClassTalents / C_Traits), used by WoW Forever
     if C_Traits and C_ClassTalents and C_ClassTalents.GetActiveConfigID then
-        diag.traits = {}
-        local ok, err = pcall(function()
+        pcall(function()
             local configID = C_ClassTalents.GetActiveConfigID()
-            diag.configID = tostring(configID)
             if not configID then return end
             local config = C_Traits.GetConfigInfo(configID)
             if not config or not config.treeIDs then return end
@@ -309,20 +287,17 @@ local function BuildPermanent()
                         local entry = C_Traits.GetEntryInfo(configID, entryID)
                         local def = entry and entry.definitionID and C_Traits.GetDefinitionInfo(entry.definitionID)
                         local spellID = def and (def.overriddenSpellID or def.spellID)
-                        local name, text, method
+                        local name, text
                         -- SetTraitEntry shows the tooltip for the rank you actually have
                         if scan.SetTraitEntry then
                             name, text = ScanTooltip("SetTraitEntry", entryID, rank)
-                            method = "SetTraitEntry"
                         end
                         if not text and spellID then
                             name, text = ScanTooltip("SetSpellByID", spellID)
-                            method = "SetSpellByID"
                         end
                         if not text and spellID and C_Spell and C_Spell.GetSpellDescription then
                             text = C_Spell.GetSpellDescription(spellID)
                             name = C_Spell.GetSpellName and C_Spell.GetSpellName(spellID) or tostring(spellID)
-                            method = "GetSpellDescription"
                         end
                         -- the tooltip's first line is "Passive"/"Instant", not the name: ask the spell API
                         local spellName
@@ -331,9 +306,6 @@ local function BuildPermanent()
                             elseif GetSpellInfo then spellName = GetSpellInfo(spellID) end
                         end
                         name = (def and def.overrideName) or spellName or ("Talent " .. tostring(entryID))
-                        table.insert(diag.traits, { node = nodeID, entry = entryID, spell = spellID,
-                            rank = rank, max = node.maxRanks, name = name or "?", method = method,
-                            text = text or "<no text>" })
                         if text then
                             permanent.talents = permanent.talents + 1
                             handle("talent", name, text, "entry" .. tostring(entryID))
@@ -342,23 +314,13 @@ local function BuildPermanent()
                 end
             end
         end)
-        if not ok then diag.traitsError = tostring(err) end
     end
 
     for _, id in ipairs(GetPassiveSpellIDs()) do
         local name, text = ScanTooltip("SetSpellByID", id)
         if name then permanent.passives = permanent.passives + 1 end
-        table.insert(diag.passives, { id = id, name = name or "?", text = text or "<no tooltip text>" })
         handle("passive", name, text)
     end
-    for _, m in ipairs(permanent.mods) do
-        table.insert(diag.mods, string.format("%s: %s %+g%%", m.source, tostring(m.key), m.pct))
-    end
-    for _, c in ipairs(permanent.convs) do
-        table.insert(diag.convs, string.format("%s: %g%% of stat %d -> %s", c.source, c.pct, c.src, c.tgt))
-    end
-    DeetStatsDB = DeetStatsDB or {}
-    DeetStatsDB.diag = diag
 end
 
 local dirty = true
@@ -404,46 +366,49 @@ local function SpellCritPerInt(class)
 end
 
 
+-- Returns a list of effect entries { label, value, style } for +amount of a stat,
+-- plus the boosted stat amount and the talent multiplier.
+-- style: "num" -> "+9.4 Attack Power", "pct" -> "+0.16% Crit", "dec1" -> "+3.5 Mana per 5 sec"
 local function Effects(statIdx, amount)
     local _, class = UnitClass("player")
     local mods, convs = GetModifiers()
     local mult = mods[statIdx] or 1
     local e = amount * mult
     local out = {}
-    local function add(s) table.insert(out, s) end
+    local function add(label, value, style) table.insert(out, { label = label, value = value, style = style or "num" }) end
     -- totals that can come from several sources (base formula + talent conversions)
     local tot = { ap = 0, rap = 0, sp = 0, armor = 0 }
 
     if statIdx == 1 then
         local form = GetDruidForm()
         tot.ap = tot.ap + e * ((form == "cat" or form == "bear") and 2 or (AP_PER_STR[class] or 1))
-        if SHIELD_CLASSES[class] then add(smart(e / 20) .. " Block Value") end
+        if SHIELD_CLASSES[class] then add("Block Value", e / 20) end
 
     elseif statIdx == 2 then
-        add(signed(e * CritPerAgi(class), 2) .. "% Crit")
-        add(signed(e / (AGI_PER_DODGE[class] or 20), 2) .. "% Dodge")
+        add("Crit", e * CritPerAgi(class), "pct")
+        add("Dodge", e / (AGI_PER_DODGE[class] or 20), "pct")
         tot.armor = tot.armor + e * 2
         tot.ap = tot.ap + e * (AP_PER_AGI[class] or ((GetDruidForm() == "cat") and 1 or 0))
         tot.rap = tot.rap + e * (RAP_PER_AGI[class] or 0)
 
     elseif statIdx == 3 then
-        add(smart(e * 10 * (mods.health or 1)) .. " Health")
+        add("Health", e * 10 * (mods.health or 1))
 
     elseif statIdx == 4 then
         if MANA_CLASSES[class] then
-            add(smart(e * 15 * (mods.mana or 1)) .. " Mana")
+            add("Mana", e * 15 * (mods.mana or 1))
             local sc = SpellCritPerInt(class)
-            if sc then add(signed(e * sc, 2) .. "% Spell Crit") end
+            if sc then add("Spell Crit", e * sc, "pct") end
         end
 
     elseif statIdx == 5 then
         if MANA_CLASSES[class] then
-            add(signed(e * (MANA_TICK_PER_SPI[class] or 1/5) * 2.5, 1) .. " Mana per 5 sec (not casting)")
+            add("Mana per 5 sec (not casting)", e * (MANA_TICK_PER_SPI[class] or 1/5) * 2.5, "dec1")
         end
         local _, race = UnitRace("player")
         local hp = HP_TICK_PER_SPI[class] or 0.1
         if race == "Troll" then hp = hp * 1.1 end
-        add(signed(e * hp, 1) .. " Health per 2 sec (out of combat)")
+        add("Health per 2 sec (out of combat)", e * hp, "dec1")
     end
 
     -- talent / passive conversions from this stat (e.g. Intellect -> Attack Power)
@@ -451,9 +416,15 @@ local function Effects(statIdx, amount)
         tot[tgt] = (tot[tgt] or 0) + e * pct / 100
     end
     for _, k in ipairs({ "ap", "rap", "sp", "armor" }) do
-        if math.abs(tot[k]) >= 0.05 then add(smart(tot[k]) .. " " .. TARGET_LABEL[k]) end
+        if math.abs(tot[k]) >= 0.05 then add(TARGET_LABEL[k], tot[k]) end
     end
     return out, e, mult
+end
+
+local function RenderEntry(en)
+    if en.style == "pct" then return signed(en.value, 2) .. "% " .. en.label end
+    if en.style == "dec1" then return signed(en.value, 1) .. " " .. en.label end
+    return smart(en.value) .. " " .. en.label
 end
 
 ---------------------------------------------------------------------------
@@ -461,7 +432,6 @@ end
 ---------------------------------------------------------------------------
 local function ParseStatLine(text)
     text = StripCodes(text):lower()
-    text = text:gsub("^enchanted: ", "")
     local sign, num, stat = text:match("^([%+%-])(%d+) (%a+)$")
     if not sign then return nil end
     local idx = STAT_INDEX[stat]
@@ -471,12 +441,45 @@ local function ParseStatLine(text)
     return idx, n
 end
 
+-- "Enchanted: +3 Stamina and +3 Agility" -> list of { idx = statIndex, amount } / { label, amount }, complete
+-- complete = false when part of the enchant isn't a "+X something" bonus (e.g. "Enchanted: Crusader")
+local function ParseEnchant(text)
+    local body = StripCodes(text):match("^[Ee]nchanted: (.*)$")
+    if not body then return nil end
+    body = body:lower():gsub("%.$", ""):gsub(" and ", ","):gsub("&", ",")
+    local parts, complete = {}, true
+    for piece in body:gmatch("[^,]+") do
+        -- "+2 Stamina" or "Stamina +2" (this client writes enchants the second way)
+        local num, pct, what = piece:match("^%s*([%+%-][%d%.]+)(%%?) (.-)%s*$")
+        if not num then
+            what, num, pct = piece:match("^%s*(.-) ([%+%-][%d%.]+)(%%?)%s*$")
+        end
+        if pct == "%" and what then what = "%" .. what end
+        local n = tonumber(num)
+        if not (n and what) then complete = false end
+        if n and what then
+            if STAT_INDEX[what] then
+                table.insert(parts, { idx = STAT_INDEX[what], amount = n })
+            elseif what == "all stats" or what == "all attributes" or what == "to all stats" then
+                for i = 1, 5 do table.insert(parts, { idx = i, amount = n }) end
+            else
+                -- other enchant bonuses ("+7 attack power", "+1% crit"): keep the label for merging
+                table.insert(parts, { label = what, amount = n })
+            end
+        end
+    end
+    return parts, complete and #parts > 0
+end
+
 -- How it works: invisible lines (non-breaking spaces) are appended to the stat line itself, so the
 -- tooltip makes room and pushes everything below down. Our smaller green text is drawn in that space.
 local NBSP = "\194\160"
 local MARK = "|cff40ff40 ("   -- start of the "(+11)" we append to boosted stat lines
+local TEAL = "|cff4dffd2"     -- colour for lines whose value we calculated (not the item's original number)
+local YELLOW = "|cffffd100"   -- colour for enchant lines
 local INDENT = 12        -- pixels the green lines are indented
 local BOTTOM_MARGIN = 4  -- pixels of space under the last green line
+local SUMMARY_GAP = 6    -- pixels of space between the item's stats and the summary block
 local state = {}   -- [tooltip] = { fontstrings, used, minWidth, active }
 
 local function Restore(tt)
@@ -494,104 +497,313 @@ end
 local function GetState(tt)
     local st = state[tt]
     if not st then
-        st = { fontstrings = {}, used = 0, spacings = {} }
+        st = { fontstrings = {}, used = 0, spacings = {}, replaced = {} }
         state[tt] = st
         tt:HookScript("OnHide", function() Restore(tt) end)
-        pcall(tt.HookScript, tt, "OnTooltipCleared", function() Restore(tt) end)
+        pcall(tt.HookScript, tt, "OnTooltipCleared", function()
+            wipe(st.replaced)   -- the lines now hold new text, nothing of ours to undo
+            Restore(tt)
+        end)
     end
     return st
 end
 
--- Long "Equip: Increases damage and healing done by magical spells..." lines -> short form.
--- Returns the replacement text, or nil if the line isn't one of these.
+-- "Equip: ..." lines: drop the "Equip:" prefix everywhere, and rewrite common stat effects
+-- in the same "+X Stat" style as normal stats.  (pattern on the lower-cased text, label)
+local EQUIP_PATTERNS = {
+    { "^increases damage and healing done by magical spells and effects by up to (%d+)", "Magic Damage" },
+    { "^increases healing done by magical spells and effects by up to (%d+)", "Healing Power" },
+    { "^increases healing done by spells and effects by up to (%d+)", "Healing Power" },
+    { "^restores (%d+) health per 5 sec", "Health per 5 sec" },
+    { "^restores (%d+) health every 5 sec", "Health per 5 sec" },
+    { "^restores (%d+) mana per 5 sec", "Mana per 5 sec" },
+    { "^restores (%d+) mana every 5 sec", "Mana per 5 sec" },
+    { "^improves your chance to get a critical strike with spells by ([%d%.]+)%%", "% Spell Crit" },
+    { "^improves your chance to hit with spells by ([%d%.]+)%%", "% Spell Hit" },
+    { "^improves your chance to get a critical strike by ([%d%.]+)%%", "% Crit" },
+    { "^improves your chance to hit by ([%d%.]+)%%", "% Hit" },
+    { "^increases your chance to dodge an attack by ([%d%.]+)%%", "% Dodge" },
+    { "^increases your chance to parry an attack by ([%d%.]+)%%", "% Parry" },
+    { "^increases your chance to block attacks with a shield by ([%d%.]+)%%", "% Block" },
+    { "^increases the block value of your shield by (%d+)", "Block Value" },
+    { "^increased defense %+(%d+)", "Defense" },
+    { "^increases attack power by (%d+)", "Attack Power" },
+    { "^increases ranged attack power by (%d+)", "Ranged Attack Power" },
+}
+
+-- Returns the replacement text for an "Equip:" line, or nil if the line isn't one.
 local function ShortenEquipLine(text)
-    local t = StripCodes(text):lower()
-    if not t:find("^equip: ") then return nil end
+    local plainText = StripCodes(text)
+    local body = plainText:match("^[Ee]quip: (.*)$")
+    if not body then return nil end
+    local t = body:lower()
     -- already-short lines like "Equip: +8 Attack Power." -> "+8 Attack Power"
-    local plain = StripCodes(text):match("^[Ee]quip: ([%+%-]%d+[^%.]*)%.?$")
+    local plain = body:match("^([%+%-][%d%.]*%d%%? [^%.]*)%.?$")
     if plain then return plain end
-    local n = t:match("^equip: increases damage and healing done by magical spells and effects by up to (%d+)")
-    if n then return "+" .. n .. " Magic Damage" end
-    n = t:match("^equip: increases healing done by magical spells and effects by up to (%d+)")
-        or t:match("^equip: increases healing done by spells and effects by up to (%d+)")
-    if n then return "+" .. n .. " Healing Power" end
-    local school
-    school, n = t:match("^equip: increases damage done by (%a+) spells and effects by up to (%d+)")
+    for _, pat in ipairs(EQUIP_PATTERNS) do
+        local n = t:match(pat[1])
+        if n then
+            if pat[2]:sub(1, 1) == "%" then return "+" .. n .. pat[2] end
+            return "+" .. n .. " " .. pat[2]
+        end
+    end
+    local school, n = t:match("^increases damage done by (%a+) spells and effects by up to (%d+)")
     if school then return "+" .. n .. " " .. school:sub(1, 1):upper() .. school:sub(2) .. " Damage" end
-    return nil
+    -- anything else (procs, special effects): keep the text, just without "Equip:"
+    return body
 end
 
+-- Draws green lines under `left`, reserving room by padding `left` with invisible lines.
+-- small = true: one font size smaller (detailed view); otherwise same size as the stat lines.
+local function PlaceBlock(tt, st, left, lines, indent, small, topGap, bottomMargin)
+    topGap = topGap or 0
+    bottomMargin = bottomMargin or BOTTOM_MARGIN
+    local firstHeight = left:GetStringHeight()
+    local spacing = (left.GetSpacing and left:GetSpacing()) or 0
+    -- reserve one invisible line per green line
+    left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #lines))
+    -- stretch the reserved lines a bit so the green block ends with a small margin
+    if left.SetSpacing then
+        table.insert(st.spacings, { fs = left, spacing = spacing })
+        -- the extra room covers both the gap above the block and the margin below it
+        left:SetSpacing(spacing + (topGap + bottomMargin) / #lines)
+    end
+
+    st.used = st.used + 1
+    local fs = st.fontstrings[st.used]
+    if not fs then
+        fs = tt:CreateFontString(nil, "ARTWORK")
+        fs:SetJustifyH("LEFT")
+        st.fontstrings[st.used] = fs
+    end
+    local file, size, flags = left:GetFont()
+    if small then
+        fs:SetFont(file, math.max((size or 12) - 1, 6), flags or "")
+        fs:SetSpacing(spacing + 1)   -- smaller font: add a little spacing so lines line up with the reserved space
+    else
+        fs:SetFont(file, size or 12, flags or "")
+        fs:SetSpacing(spacing)
+    end
+    fs:SetTextColor(GREEN[1], GREEN[2], GREEN[3])
+    fs:SetText(table.concat(lines, "\n"))
+    fs:ClearAllPoints()
+    fs:SetPoint("TOPLEFT", left, "TOPLEFT", indent, -(firstHeight + spacing + 1 + topGap))
+    fs:Show()
+    return fs:GetStringWidth() + indent
+end
+
+local function TitleCase(s)
+    return (s:gsub("(%a)(%a*)", function(a, b) return a:upper() .. b end))
+end
+
+-- Two views:
+--   default (summary): one combined block of totals under the item's stat lines. Values with several
+--                      sources (item + stats + enchant) are merged into one teal line, and enchant
+--                      stats are folded into the item's lines.
+--   Shift held       : the detailed view, sub-values under every stat line, enchant line in yellow.
 local function Annotate(tt)
     if not tt or tt == scan or not tt.GetName or not tt:GetName() then return end
     local st = GetState(tt)
     if st.active then return end
     local name = tt:GetName()
-    local found = {}
-    local shortened = false
+    local detailed = IsShiftKeyDown and IsShiftKeyDown()
+    local stats = {}         -- lines with effects: base stat lines and enchant lines
+    local baseStat = {}      -- [statIdx] = { left, text, amount, mult } for the item's own "+X Stat" lines
+    local itemLines = {}     -- [key] = other "+X Label" lines; key = lower-case label, "%" prefix for percent
+    local enchants = {}      -- { left, text, parts }
+    local changed = false
+
+    local function replace(left, original, newText)
+        st.replaced[left] = st.replaced[left] or original
+        left:SetText(newText)
+        changed = true
+    end
+
     for i = 1, tt:NumLines() do
         local left = _G[name .. "TextLeft" .. i]
         local text = left and left:GetText()
-        local short = text and ShortenEquipLine(text)
-        if short then
-            left:SetText(short)
-            shortened = true
-            text = nil
-        end
         if text then
-            -- if we already padded this line earlier (tooltip re-shown without clearing), strip it
+            -- undo anything we changed earlier (tooltip re-processed without clearing)
+            if st.replaced[left] then text = st.replaced[left]; left:SetText(text); st.replaced[left] = nil end
             local nl = text:find(MARK, 1, true) or text:find("\n" .. NBSP, 1, true)
             if nl then text = text:sub(1, nl - 1); left:SetText(text) end
-            local idx, amount = ParseStatLine(text)
-            if idx then
-                local lines, eff, mult = Effects(idx, amount)
-                -- stat boosted by a talent: show the real amount in parentheses, e.g. "+10 Stamina (+11)"
-                if math.abs(mult - 1) > 0.0001 then
-                    left:SetText(text .. MARK .. smart(eff) .. ")|r")
+
+            local enchant, complete = ParseEnchant(text)
+            if enchant and not complete then
+                -- an enchant we can't calculate with (e.g. "Crusader"): just show it in yellow
+                replace(left, text, YELLOW .. StripCodes(text) .. "|r")
+            elseif enchant then
+                local entries = {}
+                for _, part in ipairs(enchant) do
+                    if part.idx then
+                        for _, en in ipairs((Effects(part.idx, part.amount))) do table.insert(entries, en) end
+                    end
                 end
-                if #lines > 0 then table.insert(found, { left = left, lines = lines }) end
+                table.insert(stats, { left = left, entries = entries, enchant = true })
+                table.insert(enchants, { left = left, text = text, parts = enchant })
+            else
+                local short = ShortenEquipLine(text)
+                if short then replace(left, text, short); text = short end
+                local idx, amount = ParseStatLine(text)
+                if idx then
+                    local entries, eff, mult = Effects(idx, amount)
+                    table.insert(stats, { left = left, entries = entries })
+                    if not baseStat[idx] then
+                        baseStat[idx] = { left = left, text = text, amount = amount, mult = mult }
+                    end
+                    -- stat boosted by a talent: show the real amount in parentheses, e.g. "+10 Stamina (+11)"
+                    if math.abs(mult - 1) > 0.0001 then
+                        replace(left, text, text .. MARK .. smart(eff) .. ")|r")
+                    end
+                else
+                    -- other "+X Label" / "+X% Label" lines (attack power, crit, magic damage, ...) and the
+                    -- item's base "115 Armor" line can be merged with values from stats and enchants
+                    local plainText = StripCodes(text)
+                    local num, pct, label = plainText:match("^([%+%-][%d%.]+)(%%?) (.+)$")
+                    local noSign = false
+                    if not num then
+                        num, label = plainText:match("^(%d+) (Armor)$")
+                        pct, noSign = "", true
+                    end
+                    if num and tonumber(num) then
+                        local key = (pct == "%" and "%" or "") .. label:lower()
+                        if not itemLines[key] then
+                            itemLines[key] = { left = left, text = text, amount = tonumber(num),
+                                               label = label, noSign = noSign }
+                        end
+                    end
+                end
             end
         end
     end
-    if #found == 0 then
-        if shortened and tt:IsShown() then tt:Show() end   -- resize to the shorter lines
+
+    local blocks = {}
+    if detailed then
+        -- enchant lines in yellow, sub-values under every stat line
+        for _, ench in ipairs(enchants) do replace(ench.left, ench.text, YELLOW .. StripCodes(ench.text) .. "|r") end
+        for _, s in ipairs(stats) do
+            local lines = {}
+            for _, en in ipairs(s.entries) do table.insert(lines, RenderEntry(en)) end
+            if #lines > 0 then table.insert(blocks, { left = s.left, lines = lines, indent = INDENT, small = true }) end
+        end
+    elseif #stats > 0 or #enchants > 0 then
+        -- 1. enchant parts: fold into the item's lines where possible, keep the rest on the enchant line
+        local extras = {}    -- [key] = { value, label, pct } enchant bonuses that aren't primary stats
+        local enchantStat = {}
+        for _, ench in ipairs(enchants) do
+            ench.remaining = {}
+            for _, part in ipairs(ench.parts) do
+                if part.idx then
+                    if baseStat[part.idx] then
+                        enchantStat[part.idx] = (enchantStat[part.idx] or 0) + part.amount
+                    else
+                        table.insert(ench.remaining, signed(part.amount, 0) .. " " .. STAT_LABEL[part.idx])
+                    end
+                else
+                    local key = part.label
+                    local e = extras[key] or { value = 0, ench = ench }
+                    e.value = e.value + part.amount
+                    extras[key] = e
+                end
+            end
+        end
+        -- item stat + enchant stat -> one teal line, e.g. "+13 Stamina" + "+1 Stamina" -> "+14 Stamina"
+        for idx, add in pairs(enchantStat) do
+            local b = baseStat[idx]
+            local total = b.amount + add
+            local newText = TEAL .. signed(total, 0) .. " " .. STAT_LABEL[idx] .. "|r"
+            if math.abs(b.mult - 1) > 0.0001 then newText = newText .. MARK .. smart(total * b.mult) .. ")|r" end
+            replace(b.left, b.text, newText)
+        end
+
+        -- 2. add up every effect across all stat lines, keeping first-seen order
+        local agg, order = {}, {}
+        for _, s in ipairs(stats) do
+            for _, en in ipairs(s.entries) do
+                local a = agg[en.label]
+                if not a then
+                    a = { label = en.label, value = 0, style = en.style }
+                    agg[en.label] = a
+                    table.insert(order, a)
+                end
+                a.value = a.value + en.value
+            end
+        end
+
+        -- 3. values with two or more sources (item line + stats + enchant) are shown once, as a teal total
+        --    on the item's own line, e.g. "+0.5% Crit" + crit from Agility -> "+0.79% Crit"
+        local function mergeInto(line, total, style)
+            local txt
+            if line.noSign then txt = fmt(total, 0) .. " " .. line.label
+            else txt = RenderEntry({ label = line.label, style = style, value = total }) end
+            replace(line.left, line.text, TEAL .. txt .. "|r")
+        end
+        for _, a in ipairs(order) do
+            local key = (a.style == "pct" and "%" or "") .. a.label:lower()
+            local extra = extras[key] and extras[key].value or 0
+            local line = itemLines[key]
+            if line then
+                mergeInto(line, line.amount + a.value + extra, a.style)
+                a.skip = true
+                extras[key] = nil
+            elseif extras[key] then
+                a.value = a.value + extra   -- e.g. attack power from stats + from an enchant
+                extras[key] = nil
+            end
+        end
+        -- enchant bonuses with nothing from stats: merge into a matching item line, or keep on the enchant line
+        for key, e in pairs(extras) do
+            local line = itemLines[key]
+            local isPct = key:sub(1, 1) == "%"
+            if line then
+                mergeInto(line, line.amount + e.value, isPct and "pct" or "num")
+            else
+                local label = TitleCase(isPct and key:sub(2) or key)
+                table.insert(e.ench.remaining, isPct and (signed(e.value, 2) .. "% " .. label)
+                                               or (signed(e.value, 0) .. " " .. label))
+            end
+        end
+        -- enchant line now shows only what wasn't folded in (in normal white), or nothing at all
+        for _, ench in ipairs(enchants) do
+            if #ench.remaining > 0 then
+                replace(ench.left, ench.text, "|cffffffff" .. table.concat(ench.remaining, ", ") .. "|r")
+            else
+                replace(ench.left, ench.text, "")
+            end
+        end
+
+        local lines = {}
+        for _, a in ipairs(order) do
+            if not a.skip and math.abs(a.value) >= 0.005 then table.insert(lines, RenderEntry(a)) end
+        end
+        if #lines > 0 then
+            -- put the block under the last of the item's own stat lines (enchant line only if there are none)
+            local anchor
+            for _, s2 in ipairs(stats) do if not s2.enchant then anchor = s2.left end end
+            if not anchor then
+                for _, ench in ipairs(enchants) do if #ench.remaining > 0 then anchor = ench.left end end
+            end
+            if anchor then
+                -- no margin below: the totals belong together with the lines that follow
+                table.insert(blocks, { left = anchor, lines = lines, indent = 0, small = false,
+                                       topGap = SUMMARY_GAP, bottomMargin = 0 })
+            end
+        end
+    end
+
+    if #blocks == 0 then
+        if changed and tt:IsShown() then tt:Show() end   -- resize to the changed lines
         return
     end
     st.active = true
 
     local widest = 0
-    for _, f in ipairs(found) do
-        local left = f.left
-        local firstHeight = left:GetStringHeight()
-        local spacing = (left.GetSpacing and left:GetSpacing()) or 0
-        -- reserve one invisible line per green line
-        left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #f.lines))
-        -- stretch the reserved lines a bit so the green block ends with a small margin
-        if left.SetSpacing then
-            table.insert(st.spacings, { fs = left, spacing = spacing })
-            left:SetSpacing(spacing + BOTTOM_MARGIN / #f.lines)
-        end
-
-        st.used = st.used + 1
-        local fs = st.fontstrings[st.used]
-        if not fs then
-            fs = tt:CreateFontString(nil, "ARTWORK")
-            fs:SetJustifyH("LEFT")
-            st.fontstrings[st.used] = fs
-        end
-        local file, size, flags = left:GetFont()
-        fs:SetFont(file, math.max((size or 12) - 1, 6), flags or "")
-        fs:SetSpacing(spacing + 1)   -- smaller font: add a little spacing so lines line up with the reserved space
-        fs:SetTextColor(GREEN[1], GREEN[2], GREEN[3])
-        fs:SetText(table.concat(f.lines, "\n"))
-        fs:ClearAllPoints()
-        fs:SetPoint("TOPLEFT", left, "TOPLEFT", INDENT, -(firstHeight + spacing + 1))
-        fs:Show()
-        widest = math.max(widest, fs:GetStringWidth())
+    for _, b in ipairs(blocks) do
+        widest = math.max(widest, PlaceBlock(tt, st, b.left, b.lines, b.indent, b.small, b.topGap, b.bottomMargin))
     end
-
     if tt.SetMinimumWidth and tt.GetMinimumWidth then
         st.minWidth = tt:GetMinimumWidth() or 0
-        local need = widest + 30 + INDENT
+        local need = widest + 30
         if need > st.minWidth then tt:SetMinimumWidth(need) end
     end
     if tt:IsShown() then tt:Show() end
@@ -624,11 +836,26 @@ for _, e in ipairs({ "PLAYER_LOGIN", "CHARACTER_POINTS_CHANGED", "PLAYER_TALENT_
                      "TRAIT_CONFIG_UPDATED", "TRAIT_NODE_CHANGED", "ACTIVE_PLAYER_SPECIALIZATION_CHANGED" }) do
     pcall(ev.RegisterEvent, ev, e)
 end
-ev:SetScript("OnEvent", function(_, event)
+pcall(ev.RegisterEvent, ev, "MODIFIER_STATE_CHANGED")
+ev:SetScript("OnEvent", function(_, event, key)
+    if event == "MODIFIER_STATE_CHANGED" then
+        -- Shift swaps between the totals view and the detailed view: rebuild the visible item tooltip
+        if key == "LSHIFT" or key == "RSHIFT" then
+            local tt = GameTooltip
+            if tt:IsShown() and state[tt] and tt.GetItem and select(2, tt:GetItem()) then
+                if tt.RefreshData then
+                    pcall(tt.RefreshData, tt)
+                else
+                    local owner = tt:GetOwner()
+                    local onEnter = owner and owner.GetScript and owner:GetScript("OnEnter")
+                    if onEnter then pcall(onEnter, owner) end
+                end
+            end
+        end
+        return
+    end
     dirty = true
     if event == "PLAYER_LOGIN" then
-        -- build once right away so the diagnostics get saved even without hovering an item
-        if C_Timer and C_Timer.After then C_Timer.After(3, function() pcall(GetModifiers) end) end
         print(HEADER .. " loaded. Hover an item with stats. Type /deetstats to see detected talent bonuses.")
     end
 end)

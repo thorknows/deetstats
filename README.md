@@ -2,15 +2,33 @@
 
 A World of Warcraft: Forever addon that shows what the stats on an item actually give you.
 
-Under every `+X Stat` line on an item tooltip, DeetStats adds indented green lines (one font size smaller) with the real value of that stat for your character:
+Item tooltips get a green block with the **total** of what all the item's stats give you:
 
 ```
++7 Stamina
++9 Intellect (+9.4)
++70 Health
++140 Mana
++0.16% Spell Crit
++2.8 Magic Damage
++17.4 Attack Power
+```
+
+When a value comes from two or more sources, it is shown once as a total, in teal, on the item's own line. For example `+8 Attack Power` plus 9.4 attack power from Intellect becomes `+17.4 Attack Power`, and `+0.5% Crit` plus crit from Agility becomes e.g. `+0.79% Crit`. Enchants are folded into the item's lines in the same way: `+13 Stamina` with a `+1 Stamina and +12 Armor` enchant shows `+14 Stamina` and `127 Armor` (115 + 12) in teal. Enchant bonuses the item doesn't already have are shown as plain lines like `+1 Stamina`. Holding Shift shows the original enchant line, in yellow.
+
+**Hold Shift** to swap to the detailed view, which shows the sub-values under each individual stat instead, indented and one font size smaller:
+
+```
++7 Stamina
+    +70 Health
 +9 Intellect (+9.4)
     +140 Mana
     +0.16% Spell Crit
     +9.4 Attack Power
-    +2.8 Spell Damage and Healing
+    +2.8 Magic Damage
 ```
+
+The `Equip:` prefix is removed from every equip line, and common stat effects are rewritten in the `+X Stat` style, e.g. `Equip: Increases damage and healing done by magical spells and effects by up to 4.` becomes `+4 Magic Damage`, `Equip: Restores 8 health per 5 sec.` becomes `+8 Health per 5 sec`, and `Equip: Improves your chance to hit by 1%.` becomes `+1% Hit`. Other equip effects (procs and so on) keep their text, just without `Equip:`.
 
 ## What it calculates
 
@@ -35,8 +53,6 @@ Because it reads the in-game text, the numbers follow the actual rank you have. 
 
 - `/deetstats` lists every talent and passive modifier that was detected.
 - `/deetstats talents` prints the raw text of learned talents and passives that mention a percentage.
-
-A diagnostic dump is also saved to `WTF/Account/<account>/SavedVariables/DeetStats.lua` for troubleshooting.
 
 ## Install
 
