@@ -3,5 +3,6 @@
 ## Notes: Shows what each stat on an item gives you (health, mana, attack power, crit...), including talent bonuses.
 ## Author: Thor
 ## Version: 1.1.0
+## X-Curse-Project-ID: 1842884
 
 DeetStats.lua

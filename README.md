@@ -65,3 +65,7 @@ Copy the `DeetStats` folder into `World of Warcraft/_forever_/Interface/AddOns/`
 
 - English client only (talent text is parsed in English).
 - Base formulas (health per Stamina, mana per Intellect, crit per Agility and so on) use classic values. Crit and dodge ratios are level 60 values unless the client provides them.
+
+## Releasing
+
+Pushing a version tag (e.g. `git tag v1.2.0 && git push origin v1.2.0`) runs a GitHub Action that builds the zip and uploads it to CurseForge, using the tagged commit's message as the changelog. It needs the `CF_API_KEY` repository secret.

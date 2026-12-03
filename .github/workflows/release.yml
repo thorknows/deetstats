@@ -1,0 +1,47 @@
+# Pushing a tag like v1.2.0 builds DeetStats-1.2.0.zip and uploads it to CurseForge.
+# Needs the repo secret CF_API_KEY (a CurseForge API token).
+name: Release to CurseForge
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CF_PROJECT_ID: '1842884'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          mkdir -p build/DeetStats
+          cp DeetStats.lua DeetStats.toc README.md build/DeetStats/
+          # the version in the .toc always matches the tag
+          sed -i "s/^## Version: .*/## Version: $VERSION/" build/DeetStats/DeetStats.toc
+          (cd build && zip -rX "../DeetStats-$VERSION.zip" DeetStats)
+
+      - name: Upload to CurseForge
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: |
+          # game versions: every "## Interface:" number in the .toc, looked up on CurseForge
+          INTERFACES=$(grep -m1 '^## Interface:' DeetStats.toc | sed 's/^## Interface://' | tr -d ' \r')
+          curl -sS --fail -H "X-Api-Token: $CF_API_KEY" https://wow.curseforge.com/api/game/versions -o versions.json
+          GAME_VERSIONS=$(jq -c --arg list "$INTERFACES" \
+            '[.[] | select(.apiVersion as $v | ($list | split(",")) | index($v)) | .id]' versions.json)
+          echo "Game versions: $GAME_VERSIONS"
+          if [ "$GAME_VERSIONS" = "[]" ]; then echo "No matching CurseForge game versions"; exit 1; fi
+
+          # changelog: the tagged commit's message
+          git log -1 --format=%B > changelog.txt
+          jq -n --rawfile cl changelog.txt --arg name "DeetStats $VERSION" --argjson gv "$GAME_VERSIONS" \
+            '{changelog: $cl, changelogType: "text", displayName: $name, gameVersions: $gv, releaseType: "release"}' \
+            > metadata.json
+
+          curl -sS --fail-with-body -H "X-Api-Token: $CF_API_KEY" \
+            -F "metadata=<metadata.json" -F "file=@DeetStats-$VERSION.zip" \
+            "https://wow.curseforge.com/api/projects/$CF_PROJECT_ID/upload-file"
