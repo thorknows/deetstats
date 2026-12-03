@@ -1,5 +1,5 @@
 -- DeetStats: on item tooltips, shows what each "+X Stat" line actually gives you,
--- in green, one font size smaller, directly under the stat line.
+-- in pink. Default view: a bordered box of totals inside the tooltip. Shift: values under each stat line.
 -- Talent / passive % bonuses and stat conversions (e.g. Mental Dexterity: Intellect -> Attack Power)
 -- are read from your learned talents' and passive spells' tooltip text, so they follow the game's real numbers.
 
@@ -7,7 +7,7 @@ local DS = {}
 _G.DeetStats = DS
 
 local HEADER = "|cff33ff99DeetStats|r"
-local GREEN = { 0.25, 1, 0.25 }
+local PINK = { 1, 0.5, 0.78 }   -- our colour, so it can't be confused with the game's green item text
 
 ---------------------------------------------------------------------------
 -- Class data (vanilla-style base formulas)
@@ -472,14 +472,17 @@ local function ParseEnchant(text)
 end
 
 -- How it works: invisible lines (non-breaking spaces) are appended to the stat line itself, so the
--- tooltip makes room and pushes everything below down. Our smaller green text is drawn in that space.
+-- tooltip makes room and pushes everything below down. Our pink text is drawn in that space.
 local NBSP = "\194\160"
-local MARK = "|cff40ff40 ("   -- start of the "(+11)" we append to boosted stat lines
-local TEAL = "|cff4dffd2"     -- colour for lines whose value we calculated (not the item's original number)
+local MARK = "|cffff80c7 ("   -- start of the "(+11)" we append to boosted stat lines
 local YELLOW = "|cffffd100"   -- colour for enchant lines
-local INDENT = 12        -- pixels the green lines are indented
-local BOTTOM_MARGIN = 4  -- pixels of space under the last green line
-local SUMMARY_GAP = 6    -- pixels of space between the item's stats and the summary block
+local INDENT = 12        -- pixels the pink lines are indented (detailed view)
+local BOTTOM_MARGIN = 4  -- pixels of space under the last pink line (detailed view)
+local SUMMARY_GAP = 6    -- pixels of space between the item's stats and the totals box
+local BOX_PAD = 8        -- pixels between the box border and its text
+local BOX_SIDE = 10      -- pixels between the tooltip edge and the box (lines up with the tooltip text)
+local BOX_TITLE = "This item gives"
+local BOX_MARGIN = 4     -- pixels of space under the totals box
 local state = {}   -- [tooltip] = { fontstrings, used, minWidth, active }
 
 local function Restore(tt)
@@ -487,6 +490,7 @@ local function Restore(tt)
     if not st or not st.active then return end
     for _, fs in ipairs(st.fontstrings) do fs:Hide(); fs:SetText("") end
     st.used = 0
+    if st.box then st.box:Hide(); st.box.text:SetText("") end
     if st.minWidth and tt.SetMinimumWidth then tt:SetMinimumWidth(st.minWidth) end
     st.minWidth = nil
     for _, sp in ipairs(st.spacings) do sp.fs:SetSpacing(sp.spacing) end
@@ -500,6 +504,10 @@ local function GetState(tt)
         st = { fontstrings = {}, used = 0, spacings = {}, replaced = {} }
         state[tt] = st
         tt:HookScript("OnHide", function() Restore(tt) end)
+        -- keep the totals box as wide as the tooltip when the tooltip resizes
+        tt:HookScript("OnSizeChanged", function()
+            if st.box and st.box:IsShown() then st.box:SetWidth(math.max(tt:GetWidth() - 2 * BOX_SIDE, 10)) end
+        end)
         pcall(tt.HookScript, tt, "OnTooltipCleared", function()
             wipe(st.replaced)   -- the lines now hold new text, nothing of ours to undo
             Restore(tt)
@@ -553,16 +561,16 @@ local function ShortenEquipLine(text)
     return body
 end
 
--- Draws green lines under `left`, reserving room by padding `left` with invisible lines.
+-- Draws pink lines under `left`, reserving room by padding `left` with invisible lines.
 -- small = true: one font size smaller (detailed view); otherwise same size as the stat lines.
 local function PlaceBlock(tt, st, left, lines, indent, small, topGap, bottomMargin)
     topGap = topGap or 0
     bottomMargin = bottomMargin or BOTTOM_MARGIN
     local firstHeight = left:GetStringHeight()
     local spacing = (left.GetSpacing and left:GetSpacing()) or 0
-    -- reserve one invisible line per green line
+    -- reserve one invisible line per pink line
     left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #lines))
-    -- stretch the reserved lines a bit so the green block ends with a small margin
+    -- stretch the reserved lines a bit so the pink block ends with a small margin
     if left.SetSpacing then
         table.insert(st.spacings, { fs = left, spacing = spacing })
         -- the extra room covers both the gap above the block and the margin below it
@@ -584,12 +592,79 @@ local function PlaceBlock(tt, st, left, lines, indent, small, topGap, bottomMarg
         fs:SetFont(file, size or 12, flags or "")
         fs:SetSpacing(spacing)
     end
-    fs:SetTextColor(GREEN[1], GREEN[2], GREEN[3])
+    fs:SetTextColor(PINK[1], PINK[2], PINK[3])
     fs:SetText(table.concat(lines, "\n"))
     fs:ClearAllPoints()
     fs:SetPoint("TOPLEFT", left, "TOPLEFT", indent, -(firstHeight + spacing + 1 + topGap))
     fs:Show()
-    return fs:GetStringWidth() + indent
+    return fs:GetStringWidth() + indent + 30   -- tooltip width needed
+end
+
+-- Draws the totals in a bordered pink box under `left`, with a small title set into the top border,
+-- reserving room the same way as PlaceBlock. Returns the tooltip width the box needs.
+local function PlaceBox(tt, st, left, lines)
+    local firstHeight = left:GetStringHeight()
+    local spacing = (left.GetSpacing and left:GetSpacing()) or 0
+    local file, size, flags = left:GetFont()
+    size = size or 12
+    local titleSize = math.max(size - 2, 6)
+    local titleHalf = math.ceil(titleSize / 2)   -- the title sticks out above the border by about this much
+
+    -- room needed besides the text lines: gap, title, padding top and bottom, margin below
+    left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #lines))
+    if left.SetSpacing then
+        table.insert(st.spacings, { fs = left, spacing = spacing })
+        left:SetSpacing(spacing + (SUMMARY_GAP + 2 * titleHalf + 2 * BOX_PAD + BOX_MARGIN) / #lines)
+    end
+
+    local box = st.box
+    if not box then
+        box = CreateFrame("Frame", nil, tt)
+        local function tex(layer, alpha)
+            local t = box:CreateTexture(nil, layer)
+            t:SetColorTexture(PINK[1], PINK[2], PINK[3], alpha)
+            return t
+        end
+        box.bg = tex("BACKGROUND", 0.08)
+        box.bg:SetAllPoints()
+        -- border: left, right, bottom, and the top in two pieces with a gap for the title
+        box.l = tex("BORDER", 0.75); box.l:SetPoint("TOPLEFT"); box.l:SetPoint("BOTTOMLEFT"); box.l:SetWidth(1)
+        box.r = tex("BORDER", 0.75); box.r:SetPoint("TOPRIGHT"); box.r:SetPoint("BOTTOMRIGHT"); box.r:SetWidth(1)
+        box.b = tex("BORDER", 0.75); box.b:SetPoint("BOTTOMLEFT"); box.b:SetPoint("BOTTOMRIGHT"); box.b:SetHeight(1)
+        box.t1 = tex("BORDER", 0.75); box.t1:SetPoint("TOPLEFT"); box.t1:SetSize(BOX_PAD - 3, 1)
+        box.t2 = tex("BORDER", 0.75); box.t2:SetPoint("TOPRIGHT"); box.t2:SetHeight(1)
+        box.title = box:CreateFontString(nil, "OVERLAY")
+        box.title:SetJustifyH("LEFT")
+        box.title:SetPoint("LEFT", box, "TOPLEFT", BOX_PAD, 0)
+        box.text = box:CreateFontString(nil, "OVERLAY")
+        box.text:SetJustifyH("LEFT")
+        st.box = box
+    end
+    box:SetFrameLevel(tt:GetFrameLevel() + 1)
+
+    box.title:SetFont(file, titleSize, flags or "")
+    box.title:SetTextColor(PINK[1], PINK[2], PINK[3])
+    box.title:SetText(BOX_TITLE)
+    local titleWidth = box.title:GetStringWidth()
+    box.t2:ClearAllPoints()
+    box.t2:SetPoint("TOPRIGHT")
+    box.t2:SetPoint("TOPLEFT", box, "TOPLEFT", BOX_PAD + titleWidth + 3, 0)
+
+    box.text:SetFont(file, size, flags or "")
+    box.text:SetSpacing(spacing)
+    box.text:SetTextColor(PINK[1], PINK[2], PINK[3])
+    box.text:SetText(table.concat(lines, "\n"))
+    box.text:ClearAllPoints()
+    box.text:SetPoint("TOPLEFT", box, "TOPLEFT", BOX_PAD, -(BOX_PAD + titleHalf))
+
+    -- the box's left edge lines up with the tooltip text (BOX_SIDE from the tooltip's edge)
+    box:ClearAllPoints()
+    box:SetPoint("TOPLEFT", left, "TOPLEFT", BOX_SIDE - 10, -(firstHeight + spacing + 1 + SUMMARY_GAP + titleHalf))
+    box:SetHeight(box.text:GetStringHeight() + 2 * BOX_PAD + titleHalf)
+    local inner = math.max(box.text:GetStringWidth(), titleWidth + 6)
+    box:SetWidth(math.max(tt:GetWidth() - 2 * BOX_SIDE, inner + 2 * BOX_PAD))
+    box:Show()
+    return inner + 2 * BOX_PAD + 2 * BOX_SIDE
 end
 
 local function TitleCase(s)
@@ -597,9 +672,8 @@ local function TitleCase(s)
 end
 
 -- Two views:
---   default (summary): one combined block of totals under the item's stat lines. Values with several
---                      sources (item + stats + enchant) are merged into one teal line, and enchant
---                      stats are folded into the item's lines.
+--   default (summary): the item's lines as they are, plus a bordered pink box of totals under the
+--                      stat lines (item + stats + enchant added together).
 --   Shift held       : the detailed view, sub-values under every stat line, enchant line in yellow.
 local function Annotate(tt)
     if not tt or tt == scan or not tt.GetName or not tt:GetName() then return end
@@ -610,8 +684,10 @@ local function Annotate(tt)
     local stats = {}         -- lines with effects: base stat lines and enchant lines
     local baseStat = {}      -- [statIdx] = { left, text, amount, mult } for the item's own "+X Stat" lines
     local itemLines = {}     -- [key] = other "+X Label" lines; key = lower-case label, "%" prefix for percent
+    local itemOrder = {}     -- the itemLines entries in tooltip order
     local enchants = {}      -- { left, text, parts }
     local changed = false
+    local lastStat           -- the last line with a stat, enchant or equip bonus: the box goes under it
 
     local function replace(left, original, newText)
         st.replaced[left] = st.replaced[left] or original
@@ -629,9 +705,10 @@ local function Annotate(tt)
             if nl then text = text:sub(1, nl - 1); left:SetText(text) end
 
             local enchant, complete = ParseEnchant(text)
+            if enchant then lastStat = left end
             if enchant and not complete then
-                -- an enchant we can't calculate with (e.g. "Crusader"): just show it in yellow
-                replace(left, text, YELLOW .. StripCodes(text) .. "|r")
+                -- an enchant we can't calculate with (e.g. "Crusader"): yellow in the detailed view
+                if detailed then replace(left, text, YELLOW .. StripCodes(text) .. "|r") end
             elseif enchant then
                 local entries = {}
                 for _, part in ipairs(enchant) do
@@ -643,9 +720,10 @@ local function Annotate(tt)
                 table.insert(enchants, { left = left, text = text, parts = enchant })
             else
                 local short = ShortenEquipLine(text)
-                if short then replace(left, text, short); text = short end
+                if short then replace(left, text, short); text = short; lastStat = left end
                 local idx, amount = ParseStatLine(text)
                 if idx then
+                    lastStat = left
                     local entries, eff, mult = Effects(idx, amount)
                     table.insert(stats, { left = left, entries = entries })
                     if not baseStat[idx] then
@@ -666,10 +744,14 @@ local function Annotate(tt)
                         pct, noSign = "", true
                     end
                     if num and tonumber(num) then
+                        lastStat = left
                         local key = (pct == "%" and "%" or "") .. label:lower()
-                        if not itemLines[key] then
+                        if itemLines[key] then
+                            itemLines[key].amount = itemLines[key].amount + tonumber(num)
+                        else
                             itemLines[key] = { left = left, text = text, amount = tonumber(num),
-                                               label = label, noSign = noSign }
+                                               label = label, noSign = noSign, pct = pct == "%" }
+                            table.insert(itemOrder, itemLines[key])
                         end
                     end
                 end
@@ -686,37 +768,16 @@ local function Annotate(tt)
             for _, en in ipairs(s.entries) do table.insert(lines, RenderEntry(en)) end
             if #lines > 0 then table.insert(blocks, { left = s.left, lines = lines, indent = INDENT, small = true }) end
         end
-    elseif #stats > 0 or #enchants > 0 then
-        -- 1. enchant parts: fold into the item's lines where possible, keep the rest on the enchant line
-        local extras = {}    -- [key] = { value, label, pct } enchant bonuses that aren't primary stats
-        local enchantStat = {}
+    elseif #stats > 0 or #itemOrder > 0 then
+        -- the item's lines stay as they are; everything we calculate goes in one bordered box of totals.
+        -- Values that also appear on the item or the enchant (attack power, crit, armor, ...) are added in,
+        -- e.g. "+8 Attack Power" on the item + 9.4 from Intellect -> "+17.4 Attack Power" in the box.
+        local extras = {}    -- enchant bonuses that aren't primary stats, by key ("armor", "%crit", ...)
         for _, ench in ipairs(enchants) do
-            ench.remaining = {}
             for _, part in ipairs(ench.parts) do
-                if part.idx then
-                    if baseStat[part.idx] then
-                        enchantStat[part.idx] = (enchantStat[part.idx] or 0) + part.amount
-                    else
-                        table.insert(ench.remaining, signed(part.amount, 0) .. " " .. STAT_LABEL[part.idx])
-                    end
-                else
-                    local key = part.label
-                    local e = extras[key] or { value = 0, ench = ench }
-                    e.value = e.value + part.amount
-                    extras[key] = e
-                end
+                if not part.idx then extras[part.label] = (extras[part.label] or 0) + part.amount end
             end
         end
-        -- item stat + enchant stat -> one teal line, e.g. "+13 Stamina" + "+1 Stamina" -> "+14 Stamina"
-        for idx, add in pairs(enchantStat) do
-            local b = baseStat[idx]
-            local total = b.amount + add
-            local newText = TEAL .. signed(total, 0) .. " " .. STAT_LABEL[idx] .. "|r"
-            if math.abs(b.mult - 1) > 0.0001 then newText = newText .. MARK .. smart(total * b.mult) .. ")|r" end
-            replace(b.left, b.text, newText)
-        end
-
-        -- 2. add up every effect across all stat lines, keeping first-seen order
         local agg, order = {}, {}
         for _, s in ipairs(stats) do
             for _, en in ipairs(s.entries) do
@@ -729,65 +790,36 @@ local function Annotate(tt)
                 a.value = a.value + en.value
             end
         end
-
-        -- 3. values with two or more sources (item line + stats + enchant) are shown once, as a teal total
-        --    on the item's own line, e.g. "+0.5% Crit" + crit from Agility -> "+0.79% Crit"
-        local function mergeInto(line, total, style)
-            local txt
-            if line.noSign then txt = fmt(total, 0) .. " " .. line.label
-            else txt = RenderEntry({ label = line.label, style = style, value = total }) end
-            replace(line.left, line.text, TEAL .. txt .. "|r")
+        -- everything the item gives, as one list: values from its stats (with the item's own and the
+        -- enchant's matching bonuses added in), then the item's other bonuses (mana per 5 sec, attack power
+        -- against beasts, armor, ...), then enchant bonuses nothing else had
+        local lines, used = {}, {}
+        local function addLine(label, style, total)
+            if math.abs(total) >= 0.005 then
+                table.insert(lines, RenderEntry({ label = label, style = style, value = total }))
+            end
         end
         for _, a in ipairs(order) do
             local key = (a.style == "pct" and "%" or "") .. a.label:lower()
-            local extra = extras[key] and extras[key].value or 0
-            local line = itemLines[key]
-            if line then
-                mergeInto(line, line.amount + a.value + extra, a.style)
-                a.skip = true
-                extras[key] = nil
-            elseif extras[key] then
-                a.value = a.value + extra   -- e.g. attack power from stats + from an enchant
-                extras[key] = nil
+            used[key] = true
+            addLine(a.label, a.style, a.value + (itemLines[key] and itemLines[key].amount or 0) + (extras[key] or 0))
+        end
+        for _, line in ipairs(itemOrder) do
+            local key = (line.pct and "%" or "") .. line.label:lower()
+            if not used[key] then
+                used[key] = true
+                addLine(line.label, line.pct and "pct" or "num", line.amount + (extras[key] or 0))
             end
         end
-        -- enchant bonuses with nothing from stats: merge into a matching item line, or keep on the enchant line
-        for key, e in pairs(extras) do
-            local line = itemLines[key]
-            local isPct = key:sub(1, 1) == "%"
-            if line then
-                mergeInto(line, line.amount + e.value, isPct and "pct" or "num")
-            else
-                local label = TitleCase(isPct and key:sub(2) or key)
-                table.insert(e.ench.remaining, isPct and (signed(e.value, 2) .. "% " .. label)
-                                               or (signed(e.value, 0) .. " " .. label))
+        for key, value in pairs(extras) do
+            if not used[key] then
+                local isPct = key:sub(1, 1) == "%"
+                addLine(TitleCase(isPct and key:sub(2) or key), isPct and "pct" or "num", value)
             end
-        end
-        -- enchant line now shows only what wasn't folded in (in normal white), or nothing at all
-        for _, ench in ipairs(enchants) do
-            if #ench.remaining > 0 then
-                replace(ench.left, ench.text, "|cffffffff" .. table.concat(ench.remaining, ", ") .. "|r")
-            else
-                replace(ench.left, ench.text, "")
-            end
-        end
-
-        local lines = {}
-        for _, a in ipairs(order) do
-            if not a.skip and math.abs(a.value) >= 0.005 then table.insert(lines, RenderEntry(a)) end
         end
         if #lines > 0 then
-            -- put the block under the last of the item's own stat lines (enchant line only if there are none)
-            local anchor
-            for _, s2 in ipairs(stats) do if not s2.enchant then anchor = s2.left end end
-            if not anchor then
-                for _, ench in ipairs(enchants) do if #ench.remaining > 0 then anchor = ench.left end end
-            end
-            if anchor then
-                -- no margin below: the totals belong together with the lines that follow
-                table.insert(blocks, { left = anchor, lines = lines, indent = 0, small = false,
-                                       topGap = SUMMARY_GAP, bottomMargin = 0 })
-            end
+            -- the box goes under the last stat, enchant or equip line
+            table.insert(blocks, { left = lastStat, lines = lines, box = true })
         end
     end
 
@@ -799,14 +831,21 @@ local function Annotate(tt)
 
     local widest = 0
     for _, b in ipairs(blocks) do
-        widest = math.max(widest, PlaceBlock(tt, st, b.left, b.lines, b.indent, b.small, b.topGap, b.bottomMargin))
+        if b.box then
+            widest = math.max(widest, PlaceBox(tt, st, b.left, b.lines))
+        else
+            widest = math.max(widest, PlaceBlock(tt, st, b.left, b.lines, b.indent, b.small, b.topGap, b.bottomMargin))
+        end
     end
     if tt.SetMinimumWidth and tt.GetMinimumWidth then
         st.minWidth = tt:GetMinimumWidth() or 0
-        local need = widest + 30
+        local need = widest
         if need > st.minWidth then tt:SetMinimumWidth(need) end
     end
     if tt:IsShown() then tt:Show() end
+    if st.box and st.box:IsShown() then
+        st.box:SetWidth(math.max(tt:GetWidth() - 2 * BOX_SIDE, 10))
+    end
 end
 
 local errShown = false

@@ -2,21 +2,24 @@
 
 A World of Warcraft: Forever addon that shows what the stats on an item actually give you.
 
-Item tooltips get a green block with the **total** of what all the item's stats give you:
+Item tooltips are left as they are, and get a bordered **pink** box, titled *This item gives* and placed under all of the item's stat and equip lines, with the **total** of what the item gives you (pink, so it can't be confused with the game's green item text):
 
 ```
 +7 Stamina
 +9 Intellect (+9.4)
-+70 Health
-+140 Mana
-+0.16% Spell Crit
-+2.8 Magic Damage
-+17.4 Attack Power
++8 Attack Power
+┌─ This item gives ────┐
+│ +70 Health           │
+│ +140 Mana            │
+│ +0.16% Spell Crit    │
+│ +2.8 Magic Damage    │
+│ +17.4 Attack Power   │
+└──────────────────────┘
 ```
 
-When a value comes from two or more sources, it is shown once as a total, in teal, on the item's own line. For example `+8 Attack Power` plus 9.4 attack power from Intellect becomes `+17.4 Attack Power`, and `+0.5% Crit` plus crit from Agility becomes e.g. `+0.79% Crit`. Enchants are folded into the item's lines in the same way: `+13 Stamina` with a `+1 Stamina and +12 Armor` enchant shows `+14 Stamina` and `127 Armor` (115 + 12) in teal. Enchant bonuses the item doesn't already have are shown as plain lines like `+1 Stamina`. Holding Shift shows the original enchant line, in yellow.
+Values that also appear on the item or its enchant are added in, so `+8 Attack Power` on the item plus 9.4 attack power from Intellect shows as `+17.4 Attack Power` in the box. Enchants count towards the totals too.
 
-**Hold Shift** to swap to the detailed view, which shows the sub-values under each individual stat instead, indented and one font size smaller:
+**Hold Shift** to swap to the detailed view, which shows the sub-values under each individual stat instead, indented and one font size smaller. Enchant lines are shown in yellow:
 
 ```
 +7 Stamina
