@@ -495,22 +495,34 @@ local function Restore(tt)
     st.minWidth = nil
     for _, sp in ipairs(st.spacings) do sp.fs:SetSpacing(sp.spacing) end
     wipe(st.spacings)
+    -- take out the invisible padding lines too, so no empty space is left where the box was
+    for _, pd in ipairs(st.padded) do
+        if pd.fs:GetText() == pd.padded then pd.fs:SetText(pd.original) end
+    end
+    wipe(st.padded)
     st.active = false
 end
 
 local function GetState(tt)
     local st = state[tt]
     if not st then
-        st = { fontstrings = {}, used = 0, spacings = {}, replaced = {} }
+        st = { fontstrings = {}, used = 0, spacings = {}, replaced = {}, padded = {} }
         state[tt] = st
-        tt:HookScript("OnHide", function() Restore(tt) end)
+        -- Our box and lines belong to the tooltip, so they hide and show along with it. They are only
+        -- removed when the tooltip is cleared for new content (hiding the tooltip used to remove them,
+        -- and a tooltip shown again without being rebuilt then had empty space where the box was).
+        local hasCleared = pcall(tt.HookScript, tt, "OnTooltipCleared", function()
+            wipe(st.replaced)   -- the lines now hold new text, nothing of ours to undo
+            Restore(tt)
+        end)
+        if not hasCleared then tt:HookScript("OnHide", function() Restore(tt) end) end
+        tt:HookScript("OnShow", function()
+            -- keep the box drawn above the tooltip's own background and border
+            if st.box and st.active then st.box:SetFrameLevel(tt:GetFrameLevel() + 5) end
+        end)
         -- keep the totals box as wide as the tooltip when the tooltip resizes
         tt:HookScript("OnSizeChanged", function()
             if st.box and st.box:IsShown() then st.box:SetWidth(math.max(tt:GetWidth() - 2 * BOX_SIDE, 10)) end
-        end)
-        pcall(tt.HookScript, tt, "OnTooltipCleared", function()
-            wipe(st.replaced)   -- the lines now hold new text, nothing of ours to undo
-            Restore(tt)
         end)
     end
     return st
@@ -569,7 +581,9 @@ local function PlaceBlock(tt, st, left, lines, indent, small, topGap, bottomMarg
     local firstHeight = left:GetStringHeight()
     local spacing = (left.GetSpacing and left:GetSpacing()) or 0
     -- reserve one invisible line per pink line
-    left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #lines))
+    local original = left:GetText()
+    left:SetText(original .. string.rep("\n" .. NBSP, #lines))
+    table.insert(st.padded, { fs = left, original = original, padded = left:GetText() })
     -- stretch the reserved lines a bit so the pink block ends with a small margin
     if left.SetSpacing then
         table.insert(st.spacings, { fs = left, spacing = spacing })
@@ -611,7 +625,9 @@ local function PlaceBox(tt, st, left, lines)
     local titleHalf = math.ceil(titleSize / 2)   -- the title sticks out above the border by about this much
 
     -- room needed besides the text lines: gap, title, padding top and bottom, margin below
-    left:SetText(left:GetText() .. string.rep("\n" .. NBSP, #lines))
+    local original = left:GetText()
+    left:SetText(original .. string.rep("\n" .. NBSP, #lines))
+    table.insert(st.padded, { fs = left, original = original, padded = left:GetText() })
     if left.SetSpacing then
         table.insert(st.spacings, { fs = left, spacing = spacing })
         left:SetSpacing(spacing + (SUMMARY_GAP + 2 * titleHalf + 2 * BOX_PAD + BOX_MARGIN) / #lines)
@@ -640,7 +656,7 @@ local function PlaceBox(tt, st, left, lines)
         box.text:SetJustifyH("LEFT")
         st.box = box
     end
-    box:SetFrameLevel(tt:GetFrameLevel() + 1)
+    box:SetFrameLevel(tt:GetFrameLevel() + 5)
 
     box.title:SetFont(file, titleSize, flags or "")
     box.title:SetTextColor(PINK[1], PINK[2], PINK[3])
